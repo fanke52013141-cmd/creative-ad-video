@@ -118,6 +118,41 @@ class PromptRenderingTests(unittest.TestCase):
         with self.assertRaisesRegex(FlowError,'rendered prompt differs'):
             validate_and_render(candidate,spec,{'supports_audio':True})
 
+    def test_voice_reference_is_declared_first_and_every_dialogue_names_speaker(self):
+        candidate,spec=prompt_fixture()
+        candidate['timeline'][0]['sound']='陈泽说“先走。”，停半拍后说“再说。”'
+        candidate['audio']='陈泽说“先走。”，停半拍后说“再说。”，风底压低。'
+        candidate['voice_references']=[{
+            'voice_id':'VOICE001', 'speaker_id':'陈泽', 'character_id':'CHAR001',
+            'canonical_name':'VOICE001_陈泽_声音参考', 'file':'media/voice.mp3',
+            'sha256':'b'*64, 'duration_ms':3000, 'format':'mp3',
+        }]
+        candidate['dialogue_cues']=[{
+            'cue_id':'DX-001', 'speaker_id':'陈泽', 'voice_id':'VOICE001',
+            'text':'先走。再说。', 'video_ids':['V001'],
+        }]
+        output=validate_and_render(candidate,spec,{'supports_audio':True})
+        rendered=output['prompt']
+        self.assertTrue(rendered.startswith('声音参考声明：'))
+        self.assertLess(rendered.index('声音参考声明：'),rendered.index('素材声明：'))
+        self.assertIn('@声音1：VOICE001_陈泽_声音参考.mp3',rendered)
+        self.assertIn('[说话人：陈泽]“先走。”',rendered)
+        self.assertIn('[说话人：陈泽]“再说。”',rendered)
+
+    def test_scene_reference_stays_bound_but_never_enters_video_prompt(self):
+        candidate,spec=prompt_fixture()
+        scene={'reference_key':'SCENE001.work.front','canonical_name':'SCENE001_室内_默认_正面_r001',
+               'file':'media/scene.png','sha256':'c'*64,'media_revision':1,
+               'planned_slot':2,'role':'场景布局与光源','asset_kind':'space'}
+        candidate['references'].append(scene)
+        spec['references'].append(deepcopy(scene))
+        output=validate_and_render(candidate,spec,{'supports_audio':True})
+        self.assertNotIn('SCENE001_室内_默认_正面_r001',output['prompt'])
+        self.assertNotIn('@图片2',output['prompt'])
+        candidate['global_setting']='{{ref:SCENE001.work.front}}里站着。'
+        with self.assertRaisesRegex(FlowError,'scene references'):
+            validate_and_render(candidate,spec,{'supports_audio':True})
+
 
 if __name__=='__main__':
     unittest.main()

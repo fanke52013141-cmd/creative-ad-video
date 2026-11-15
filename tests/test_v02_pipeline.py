@@ -16,7 +16,7 @@ import yaml
 from video_flow import engine
 from video_flow.contracts import FlowError
 from video_flow.production_plan import build_production_plan
-from video_flow.production_runtime import mode_profile
+from video_flow.production_runtime import board_canvas_size, mode_profile
 from video_flow.storage import digest, read, write
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -215,6 +215,7 @@ class V02PipelineTests(unittest.TestCase):
         self.assertEqual(len(boards),4)
         for packet in boards:
             self.assertEqual(len(packet['inputs']['storyboard']['items']),3)
+            self.assertEqual(packet['fanout']['spec']['size'],'1280x2160')
             self.assertEqual(len(packet['fanout']['references']),3)
             for ref in packet['fanout']['references']:
                 self.assertEqual(digest(self.run/ref['file']),ref['sha256'])
@@ -228,7 +229,7 @@ class V02PipelineTests(unittest.TestCase):
         output=self.base/'delivery'
         result=engine.package(self.run,format='external-production',out=output)
         self.assertTrue(result)
-        self.assertEqual(len(list(output.rglob('*.png'))),10)
+        self.assertEqual(len(list(output.rglob('*.png'))),22)
         self.assertEqual(len(list(output.rglob('*_视频提示词.txt'))),4)
         self.assertEqual(len(list(output.rglob('*_参考图映射.txt'))),4)
         for name in ('剧本.txt','详细分镜.txt','交付清单.txt'):
@@ -264,6 +265,13 @@ class V02PipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(FlowError,'not ready'):
             engine.dispatch(self.run,'board_media','SB001')
         self.assertNotIn('board_media',engine.status(self.run)['ready'])
+
+    def test_board_canvas_stacks_16_by_9_panels_vertically(self):
+        self.assertEqual(board_canvas_size('1280x720', 1), '1280x720')
+        self.assertEqual(board_canvas_size('1280x720', 2), '1280x1440')
+        self.assertEqual(board_canvas_size('1280x720', 3), '1280x2160')
+        with self.assertRaisesRegex(FlowError, 'each board panel must be 16:9'):
+            board_canvas_size('1280x1280', 2)
 
     def test_config_tamper_blocks_progress(self):
         path=self.run/'standard/production.json'

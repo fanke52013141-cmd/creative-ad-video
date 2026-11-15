@@ -717,6 +717,9 @@ def package(run, format=None, out=None):
             report = audit(run)
             require(report['status'] == 'clean', 'run audit failed: ' + '; '.join(report['violations']))
             artifacts = {name: artifact(run, state, name) for name in state['artifacts']}
+            voice_handoff = run / 'artifacts/voice_handoff/1.json'
+            if voice_handoff.is_file():
+                artifacts['voice_handoff'] = read(voice_handoff)
             if out is None:
                 (run / 'deliveries').mkdir(exist_ok=True)
                 out = run / 'deliveries' / ('PKG-' + uuid.uuid4().hex)

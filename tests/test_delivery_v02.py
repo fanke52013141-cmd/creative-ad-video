@@ -1,7 +1,7 @@
 """Portable export behavior, with deliberately synthetic artwork and writing."""
 import copy
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
 import unittest
@@ -101,9 +101,9 @@ class DeliveryTests(unittest.TestCase):
         result = self.export()
         report = verify_package(self.output)
         self.assertTrue(result['validation']['passed'])
-        self.assertEqual(report['images_decoded'], 10)
+        self.assertEqual(report['images_decoded'], 22)
         self.assertEqual(report['segments_checked'], 4)
-        self.assertEqual(report['files_checked'], 21)
+        self.assertEqual(report['files_checked'], 33)
         self.assertIn('原文台词。', (self.output / '剧本.txt').read_text(encoding='utf-8-sig'))
         self.assertIn('主运镜：固定', (self.output / '详细分镜.txt').read_text(encoding='utf-8-sig'))
         self.assertEqual((self.output / '详细分镜.txt').read_text(encoding='utf-8-sig').count('镜号：'), 12)
@@ -113,6 +113,73 @@ class DeliveryTests(unittest.TestCase):
         shutil.copytree(self.output, moved)
         shutil.rmtree(self.run)
         self.assertTrue(verify_package(moved)['passed'])
+
+    def test_each_segment_folder_is_flat_self_contained_reference_set(self):
+        self.export()
+        manifest = self.manifest()
+        for segment in manifest['segments']:
+            video_id = segment['video_id']
+            folder = self.output / '分镜板' / video_id
+            self.assertFalse(any(entry.is_dir() for entry in folder.iterdir()))
+            expected = {
+                f'{video_id}_视频提示词.txt',
+                f'{video_id}_参考图映射.txt',
+            }
+            for reference in segment['references']:
+                path = reference['path']
+                self.assertEqual(PurePosixPath(path).parent.as_posix(), f'分镜板/{video_id}')
+                expected.add(PurePosixPath(path).name)
+                self.assertIn(path, (self.output / segment['mapping_path']).read_text(encoding='utf-8-sig'))
+            self.assertEqual({entry.name for entry in folder.iterdir()}, expected)
+
+    def test_character_voice_reference_is_copied_into_each_relevant_flat_segment(self):
+        source = self.run / 'media/voice.mp3'
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(b'ID3 synthetic voice payload')
+        second = self.run / 'media/voice2.mp3'
+        second.write_bytes(b'ID3 second synthetic voice payload')
+        prompt = self.artifacts['video_prompts']['items'][0]
+        prompt['prompt'] += '\n陈泽说一次“原文台词。”'
+        self.artifacts['voice_handoff'] = {
+            'schema_version':'0.2.0', 'type':'voice_handoff',
+            'voices':[{'voice_id':'VOICE001', 'speaker_id':'CHAR001',
+                       'character_id':'CHAR001', 'canonical_name':'VOICE001_CHAR001_声音参考',
+                       'source_name':'声音.mp3', 'file':'media/voice.mp3',
+                       'sha256':file_hash(source), 'duration_ms':3000,
+                       'format':'mp3', 'role':'角色声音参考'},
+                      {'voice_id':'VOICE002', 'speaker_id':'CHAR002',
+                       'character_id':'CHAR002', 'canonical_name':'VOICE002_CHAR002_声音参考',
+                       'source_name':'声音2.mp3', 'file':'media/voice2.mp3',
+                       'sha256':file_hash(second), 'duration_ms':3000,
+                       'format':'mp3', 'role':'角色声音参考'}],
+            'cues':[{'cue_id':'DX-001', 'speaker_id':'CHAR001', 'voice_id':'VOICE001',
+                     'text':'原文台词。', 'video_ids':['V001']}],
+        }
+        with patch('video_flow.delivery.inspect_audio',
+                   return_value={'duration_ms':3000, 'format':'mp3'}), \
+             patch('video_flow.delivery_validation.inspect_audio',
+                   return_value={'duration_ms':3000, 'format':'mp3'}):
+            result = self.export()
+            report = verify_package(self.output)
+        self.assertTrue(result['validation']['passed'])
+        self.assertEqual(report['voice_references_checked'], 2)
+        manifest = self.manifest()
+        voice = manifest['segments'][0]['voice_references'][0]
+        self.assertEqual(PurePosixPath(voice['path']).parent.as_posix(), '分镜板/V001')
+        self.assertTrue((self.output / voice['path']).is_file())
+        self.assertTrue((self.output / '声音参考/VOICE001_CHAR001_声音参考.mp3').is_file())
+        text = (self.output / manifest['segments'][0]['prompt_path']).read_text(encoding='utf-8-sig')
+        self.assertTrue(text.startswith('声音参考声明：'))
+        self.assertIn('[说话人：CHAR001]“原文台词。”', text)
+        v003 = manifest['segments'][2]
+        self.assertEqual([row['voice_id'] for row in v003['voice_references']], ['VOICE002'])
+        self.assertTrue((self.output / v003['voice_references'][0]['path']).is_file())
+        scene_asset = next(row for row in manifest['assets'] if row['kind'] == 'space')
+        scene = scene_asset['references'][0]
+        prompt_text = (self.output / manifest['segments'][0]['prompt_path']).read_text(encoding='utf-8-sig')
+        mapping_text = (self.output / manifest['segments'][0]['mapping_path']).read_text(encoding='utf-8-sig')
+        self.assertNotIn(scene['canonical_name'], prompt_text)
+        self.assertIn(scene['canonical_name'], mapping_text)
 
     def test_deleted_renamed_and_tampered_files_fail_without_trusting_report(self):
         self.export()

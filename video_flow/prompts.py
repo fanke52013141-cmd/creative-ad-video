@@ -2,6 +2,7 @@
 from __future__ import annotations
 import re
 from .contracts import require, text
+from .voice_handoff import render_voice_section
 
 TOKEN = re.compile(r'\{\{ref:([^{}]+)\}\}')
 
@@ -28,7 +29,14 @@ def validate_and_render(candidate, spec, mode=None):
     tag_template = mode.get('image_tag_template', '@图片{slot}')
     require(tag_template.count('{slot}') == 1 and '{' not in tag_template.replace('{slot}', '')
             and '}' not in tag_template.replace('{slot}', ''), 'unsupported image tag template')
+    scene_keys = {
+        ref['reference_key'] for ref in references
+        if ref.get('asset_kind') == 'space'
+    }
     def render(value):
+        used = set(TOKEN.findall(value))
+        require(not (used & scene_keys),
+                'scene references must not enter video prompt: ' + ', '.join(sorted(used & scene_keys)))
         return reference_text(value, references, tag_template)
     require(candidate.get('type') == 'video_prompt', 'expected video_prompt')
     require(candidate.get('schema_version') == '0.2.0', 'video_prompt schema_version must be 0.2.0')
@@ -44,6 +52,8 @@ def validate_and_render(candidate, spec, mode=None):
     require(isinstance(timeline, list) and len(timeline) == len(segment['timeline']), 'prompt timeline coverage mismatch')
     lines = ['素材声明：']
     for ref in references:
+        if ref['reference_key'] in scene_keys:
+            continue
         lines.append(tag_template.format(slot=ref['planned_slot']) + f"：{ref['canonical_name']}；用途：{ref['role']}。")
     lines.extend(['', '全局设定：', render(candidate['global_setting']), '', '动作与镜头：'])
     for row, planned in zip(timeline, segment['timeline']):
@@ -63,6 +73,14 @@ def validate_and_render(candidate, spec, mode=None):
     lines.extend(['', '约束：', render(candidate['constraints']), '',
                   '开场承接：' + continuity(segment['continuity_in']), '结束承接：' + continuity(segment['continuity_out'])])
     rendered = '\n'.join(lines) + '\n'
+    voice_references = candidate.get('voice_references')
+    dialogue_cues = candidate.get('dialogue_cues')
+    if voice_references is not None or dialogue_cues is not None:
+        require(isinstance(voice_references, list) and isinstance(dialogue_cues, list),
+                'voice_references and dialogue_cues must be provided together')
+        rendered = render_voice_section(
+            segment['video_id'], rendered, voice_references, dialogue_cues
+        )
     if 'prompt' in candidate:
         require(candidate['prompt'] == rendered, 'rendered prompt differs from structured candidate')
     return dict(candidate, prompt=rendered, references=references,

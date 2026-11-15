@@ -1,15 +1,17 @@
-"""Deterministic TXT/image export of an already accepted production snapshot."""
+"""Deterministic TXT, image, and voice-reference export of an accepted production snapshot."""
 from __future__ import annotations
 
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import uuid
 
 from .contracts import FlowError, require, text
 from .delivery_validation import (ASSET_DIRECTORIES, MANIFEST_PATH, REPORT_PATH,
                                   file_hash, inspect_image, package_path, verify_package)
+from .voice_handoff import (VOICE_DIRECTORY, inspect_audio, render_voice_section)
 
 
 def _items(artifacts, name):
@@ -29,6 +31,23 @@ def _name(value, location):
 def _seconds(milliseconds):
     require(type(milliseconds) is int and milliseconds >= 0, 'duration must be integer milliseconds')
     return f'{milliseconds / 1000:.3f}'.rstrip('0').rstrip('.')
+
+
+def _without_scene_prompt_references(body, scene_references, tag_template):
+    """Keep scene uploads in the V folder while removing them from prompt text."""
+    rendered = body
+    for reference in scene_references:
+        tag = tag_template.format(slot=reference['planned_slot'])
+        canonical = re.escape(reference['canonical_name'])
+        rendered = re.sub(
+            r'(?m)^(?:' + re.escape(tag) + r'：)?' + canonical
+            + r'(?:；用途：[^\r\n]*)?\r?\n?',
+            '', rendered,
+        )
+        rendered = rendered.replace(tag + f'（{reference["canonical_name"]}）', '')
+        rendered = re.sub(re.escape(tag) + r'(?![0-9])', '', rendered)
+    rendered = rendered.replace('；；', '；').replace('。；', '；')
+    return rendered
 
 
 def _story_text(story):
@@ -99,7 +118,10 @@ def export_production_package(run, artifacts, output, config):
     manifest = {'schema_version': '0.2.0', 'package_id': 'PKG-' + uuid.uuid4().hex,
                 'status': 'production_package_ready', 'platform_binding_status': 'pending',
                 'external_result_status': 'unverified', 'board_max_panels': config.get('board_max_panels', 4),
-                'files': [], 'assets': [], 'asset_categories': {}, 'segments': [], 'boards': [],
+                'files': [], 'assets': [], 'asset_categories': {}, 'voice_references': [],
+                'voice_reference_status': 'not_provided',
+                'prompt_reference_policy': {'scene_declaration_in_video_prompt': False},
+                'segments': [], 'boards': [],
                 'shots': [{'shot_id': row['id'], 'duration_ms': row['duration_ms'],
                            'order': row['order'], 'scene_id': row['scene_id']} for row in shots],
                 'source_content_hashes': {name: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
@@ -118,6 +140,7 @@ def export_production_package(run, artifacts, output, config):
     by_source = {}
     source_rows = {}
     reference_paths = {}
+    asset_kind_by_key = {}
 
     def add_text(relative, body, role):
         require(text(body), f'empty generated text: {relative}')
@@ -128,7 +151,7 @@ def export_production_package(run, artifacts, output, config):
         require(relative not in files, f'duplicate delivery file: {relative}')
         files[relative] = record
 
-    def add_image(row, relative):
+    def add_image(row, relative, *, role=None, track_primary=True):
         source = package_path(run, row['file'])
         require(file_hash(source) == row.get('sha256'), f'media hash mismatch: {row["file"]}')
         details = inspect_image(source)
@@ -139,17 +162,81 @@ def export_production_package(run, artifacts, output, config):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         require(file_hash(target) == row['sha256'], f'copy hash mismatch: {relative}')
-        role = 'asset_image' if PurePosixPath(relative).parts[0] in ASSET_DIRECTORIES.values() else 'board_image'
+        if role is None:
+            role = ('asset_image' if PurePosixPath(relative).parts[0] in ASSET_DIRECTORIES.values()
+                    else 'board_image')
         files[relative] = {'path': relative, 'role': role, 'size': target.stat().st_size,
                            'sha256': row['sha256'], **details}
-        by_source[(row['file'], row['sha256'])] = relative
+        if track_primary:
+            by_source[(row['file'], row['sha256'])] = relative
         source_rows[(row['file'], row['sha256'])] = row
 
+    def add_audio(row, relative, *, role):
+        source = package_path(run, row['file'])
+        require(file_hash(source) == row.get('sha256'), f'voice hash mismatch: {row["file"]}')
+        details = inspect_audio(source)
+        require(row.get('format') == details['format']
+                and row.get('duration_ms') == details['duration_ms'],
+                f'voice metadata mismatch: {row["file"]}')
+        require(relative not in files, f'duplicate voice file: {relative}')
+        target = package_path(temporary, relative, exists=False)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        require(file_hash(target) == row['sha256'], f'voice copy hash mismatch: {relative}')
+        files[relative] = {'path': relative, 'role': role, 'size': target.stat().st_size,
+                           'sha256': row['sha256'], **details}
+
     try:
-        for directory in (*ASSET_DIRECTORIES.values(), '分镜板', '_校验'):
+        for directory in (*ASSET_DIRECTORIES.values(), VOICE_DIRECTORY, '分镜板', '_校验'):
             (temporary / directory).mkdir()
         add_text('剧本.txt', _story_text(story), 'story')
         add_text('详细分镜.txt', _storyboard_text(shots), 'storyboard')
+        handoff = artifacts.get('voice_handoff', {'voices': [], 'cues': []})
+        require(isinstance(handoff, dict) and isinstance(handoff.get('voices'), list)
+                and isinstance(handoff.get('cues'), list), 'invalid voice handoff')
+        if handoff.get('voices') or handoff.get('cues'):
+            manifest['voice_reference_status'] = 'provided'
+        voices = handoff['voices']
+        dialogue_cues = handoff['cues']
+        voice_index = {}
+        speaker_index = {}
+        voice_paths = {}
+        for voice in voices:
+            voice_id = voice.get('voice_id')
+            speaker_id = voice.get('speaker_id')
+            require(text(voice_id) and voice_id not in voice_index, f'duplicate voice id: {voice_id}')
+            require(text(speaker_id) and speaker_id not in speaker_index,
+                    f'duplicate voice speaker: {speaker_id}')
+            stem = _name(voice.get('canonical_name'), voice_id)
+            require(PurePosixPath(voice.get('file', '')).suffix.lower() == '.mp3',
+                    f'voice must be MP3: {voice_id}')
+            relative = f'{VOICE_DIRECTORY}/{stem}.mp3'
+            add_audio(voice, relative, role='voice_reference')
+            voice_index[voice_id] = voice
+            speaker_index[speaker_id] = voice
+            voice_paths[voice_id] = relative
+            manifest['voice_references'].append({
+                'voice_id': voice_id, 'speaker_id': speaker_id,
+                'character_id': voice.get('character_id'),
+                'canonical_name': stem, 'source_name': voice.get('source_name'),
+                'path': relative, 'sha256': voice['sha256'],
+                'duration_ms': voice['duration_ms'], 'format': voice['format'],
+                'role': voice.get('role', '角色声音参考'),
+            })
+        cue_index = {}
+        for cue in dialogue_cues:
+            cue_id = cue.get('cue_id')
+            require(text(cue_id) and cue_id not in cue_index, f'duplicate dialogue cue: {cue_id}')
+            require(text(cue.get('speaker_id')) and text(cue.get('text')),
+                    f'invalid dialogue cue: {cue_id}')
+            require(isinstance(cue.get('video_ids'), list) and cue['video_ids']
+                    and all(text(value) for value in cue['video_ids']),
+                    f'invalid dialogue cue segments: {cue_id}')
+            if cue.get('voice_id'):
+                require(cue['voice_id'] in voice_index
+                        and speaker_index.get(cue['speaker_id'], {}).get('voice_id') == cue['voice_id'],
+                        f'unknown or mismatched dialogue voice: {cue_id}')
+            cue_index[cue_id] = cue
         # First copy independently required media. Scene-covered requirements are
         # resolved in a second pass so registry order cannot change the outcome.
         for asset in assets:
@@ -174,8 +261,10 @@ def export_production_package(run, artifacts, output, config):
                 relative = ASSET_DIRECTORIES[kind] + '/' + stem + suffix
                 add_image(row, relative)
                 reference_paths[key] = relative
+                asset_kind_by_key[key] = kind
                 asset_record['references'].append({'reference_key': key, 'canonical_name': stem,
                     'path': relative, 'media_revision': row['revision'],
+                    'asset_kind': kind,
                     'coverage_policy': requirement['coverage_policy'], 'required': requirement['required']})
         used_media = set(reference_paths)
         require(set(media_index) == used_media, 'asset media contains unregistered or duplicate image requirements')
@@ -190,8 +279,10 @@ def export_production_package(run, artifacts, output, config):
                 relative = reference_paths[covered_by]
                 require(relative.startswith('场景资产/'), f'asset must be covered by scene image: {key}')
                 reference_paths[key] = relative
+                asset_kind_by_key[key] = kind
                 asset_record['references'].append({'reference_key': key, 'canonical_name': PurePosixPath(relative).stem,
-                    'path': relative, 'coverage_policy': 'scene_reference', 'covered_by': covered_by, 'required': True})
+                    'path': relative, 'asset_kind': kind,
+                    'coverage_policy': 'scene_reference', 'covered_by': covered_by, 'required': True})
         for kind in ASSET_DIRECTORIES:
             count = sum(asset['kind'] == kind for asset in assets)
             manifest['asset_categories'][kind] = {'count': count, 'status': 'applicable' if count else 'not_applicable'}
@@ -227,16 +318,84 @@ def export_production_package(run, artifacts, output, config):
                 require(reference.get('media_revision', source_row['revision']) == source_row['revision'],
                         f'reference revision mismatch: {video_id}/{key}')
                 refs.append({k: reference[k] for k in ('reference_key', 'canonical_name', 'sha256', 'planned_slot', 'role')})
-                refs[-1]['path'] = relative
+                refs[-1]['source_path'] = relative
+                if key in board_index:
+                    local_path = relative
+                else:
+                    suffix = Path(relative).suffix.lower()
+                    local_path = f"分镜板/{video_id}/{reference['canonical_name']}{suffix}"
+                    add_image(source_row, local_path, role='segment_reference_image', track_primary=False)
+                refs[-1]['path'] = local_path
+            active_cues = [
+                cue for cue in dialogue_cues if video_id in cue['video_ids']
+            ]
+            character_ids = sorted({
+                reference['reference_key'].split('.', 1)[0]
+                for reference in refs
+                if reference['reference_key'].startswith('CHAR')
+            })
+            scene_references = [
+                reference for reference in refs
+                if asset_kind_by_key.get(reference['reference_key']) == 'space'
+            ]
+            active_voice_ids = [
+                voice['voice_id'] for voice in voices
+                if voice.get('character_id') in character_ids
+            ]
+            active_voice_ids.extend(
+                cue['voice_id'] for cue in active_cues if cue.get('voice_id')
+            )
+            active_voice_ids = list(dict.fromkeys(active_voice_ids))
+            segment_voice_refs = []
+            for voice_id in active_voice_ids:
+                voice = voice_index[voice_id]
+                relative = voice_paths[voice_id]
+                local_path = f'分镜板/{video_id}/{PurePosixPath(relative).name}'
+                add_audio(voice, local_path, role='segment_voice_reference')
+                segment_voice_refs.append({
+                    'voice_id': voice_id, 'speaker_id': voice['speaker_id'],
+                    'character_id': voice.get('character_id'),
+                    'canonical_name': voice['canonical_name'],
+                    'source_path': relative, 'path': local_path,
+                    'sha256': voice['sha256'], 'duration_ms': voice['duration_ms'],
+                    'format': voice['format'], 'role': voice.get('role', '角色声音参考'),
+                })
             prompt_path = f'分镜板/{video_id}/{video_id}_视频提示词.txt'
             mapping_path = f'分镜板/{video_id}/{video_id}_参考图映射.txt'
-            add_text(prompt_path, prompt['prompt'], 'video_prompt')
+            prompt_text = prompt['prompt']
+            image_tag = (manifest.get('platform_profile') or {}).get('limits', {}).get(
+                'image_tag_template', '@图片{slot}'
+            )
+            prompt_text = _without_scene_prompt_references(
+                prompt_text, scene_references, image_tag
+            )
+            if handoff.get('voices') or handoff.get('cues'):
+                prompt_text = render_voice_section(
+                    video_id, prompt_text, voices, dialogue_cues,
+                    character_ids=character_ids,
+                )
+            add_text(prompt_path, prompt_text, 'video_prompt')
             mapping = [f'生成片段：{video_id}', f"模式：{segment['mode']}",
                        f"目标时长：{_seconds(segment['generation_duration_ms'])}秒",
                        '绑定状态：计划上传顺序；实际上传后核对平台显示标签。', '']
             for reference in refs:
+                purpose = reference['role']
+                if reference in scene_references:
+                    purpose += '；场景参考图保留在V目录，不写入视频提示词'
                 mapping += [f"计划上传位{reference['planned_slot']}：{reference['path']}",
-                            f"正式名称：{reference['canonical_name']}", f"用途：{reference['role']}", '']
+                            f"正式名称：{reference['canonical_name']}", f"用途：{purpose}", '']
+            for index, voice in enumerate(segment_voice_refs, 1):
+                mapping += [f"声音参考{index}：{voice['path']}",
+                            f"绑定角色：{voice['speaker_id']}",
+                            f"正式名称：{voice['canonical_name']}.mp3",
+                            f"用途：{voice['role']}", '']
+            if active_cues:
+                mapping += ['对白与说话人：']
+                for cue in active_cues:
+                    mapping.append(
+                        f"{cue['cue_id']}｜说话人：{cue['speaker_id']}｜“{cue['text']}”"
+                    )
+                mapping.append('')
             mapping += ['源镜头及保留范围：']
             for span in segment['source_spans']:
                 mapping.append(f"{span['shot_id']}：{_seconds(span['source_start_ms'])}—{_seconds(span['source_end_ms'])}秒")
@@ -250,12 +409,22 @@ def export_production_package(run, artifacts, output, config):
                     mapping.append(f"{_seconds(cue['local_start_ms'])}—{_seconds(cue['local_end_ms'])}秒：" + reference_text(cue['sound'], prompt['references'], tag))
             add_text(mapping_path, '\n'.join(mapping), 'reference_mapping')
             manifest['segments'].append({**segment, 'prompt_path': prompt_path,
-                                         'mapping_path': mapping_path, 'references': refs})
+                                         'mapping_path': mapping_path, 'references': refs,
+                                         'voice_references': segment_voice_refs,
+                                         'dialogue_cues': active_cues,
+                                         'character_ids': character_ids,
+                                         'scene_reference_keys': [
+                                             reference['reference_key'] for reference in scene_references
+                                         ]})
         listing = [f"制作包：{manifest['package_id']}",
                    ('状态：合成测试制作包；不能作为实际视觉效果验收。' if manifest['synthetic'] else
                     '状态：前期制作包就绪；外部视频效果尚未验证。'),
                    '平台素材绑定：待执行，请按每段参考图映射上传并核对。',
-                   f'剧本场数：{len(story)}；镜头数：{len(shots)}；生成片段数：{len(segments)}；分镜板数：{len(boards)}。']
+                   f'剧本场数：{len(story)}；镜头数：{len(shots)}；生成片段数：{len(segments)}；'
+                   f'分镜板数：{len(boards)}；角色声音参考数：{len(voices)}。',
+                   '分镜板目录规则：每个V目录扁平自包含板图、视频提示词、参考映射、'
+                   '本段实际引用图片及全部同屏角色声音参考；段目录内不设分类子目录。',
+                   '提示词场景政策：场景图保留在V目录和映射中，但不写场景参考声明或场景图片位。']
         for kind, directory in ASSET_DIRECTORIES.items():
             category = manifest['asset_categories'][kind]
             listing.append(f"{directory}：{category['count']}项" + ('；不适用。' if not category['count'] else '。'))

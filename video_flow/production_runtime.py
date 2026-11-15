@@ -60,8 +60,21 @@ def resolve_references(keys, artifacts, run):
         role = {'character': '人物外观与服装', 'space': '场景布局与光源', 'prop': '物品形制与状态', 'board': '镜序与构图参考'}[row['kind']]
         result.append({'reference_key': key, 'canonical_name': row['canonical_name'],
                        'file': row['file'], 'sha256': row['sha256'], 'media_revision': row['revision'],
-                       'planned_slot': len(result)+1, 'role': role})
+                       'planned_slot': len(result)+1, 'role': role,
+                       'asset_kind': row['kind']})
     return result
+
+
+def board_canvas_size(panel_size, panel_count):
+    """Stack 16:9 storyboard panels vertically without changing their cell size."""
+    try:
+        width, height = map(int, panel_size.split('x'))
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError('board panel size must use WIDTHxHEIGHT') from None
+    require(width > 0 and height > 0, 'board panel size must be positive')
+    require(width * 9 == height * 16, 'each board panel must be 16:9')
+    require(isinstance(panel_count, int) and panel_count > 0, 'board must contain at least one panel')
+    return f'{width}x{height * panel_count}'
 
 
 def queue(row, artifacts, config):
@@ -79,7 +92,12 @@ def queue(row, artifacts, config):
                              **requirement, 'size': row['fanout']['size_by_kind'][asset['kind']]})
         return rows
     if mode == 'per_board':
-        return [dict(board, item=board['board_id'], kind='board', size=row['fanout']['default_size']) for board in source['boards']]
+        return [dict(
+            board,
+            item=board['board_id'],
+            kind='board',
+            size=board_canvas_size(row['fanout']['default_size'], len(board['panels'])),
+        ) for board in source['boards']]
     if mode == 'per_segment':
         return [{'item': 'PROMPT-' + segment['video_id'], 'kind': 'video_prompt', 'segment': segment,
                  'video_id': segment['video_id'], 'size': ''} for segment in source['segments']]

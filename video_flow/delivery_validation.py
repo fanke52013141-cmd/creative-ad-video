@@ -6,9 +6,11 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 import unicodedata
 
 from .contracts import FlowError, require, text
+from .voice_handoff import VOICE_DIRECTORY, inspect_audio, speech_fragments
 
 ASSET_DIRECTORIES = {'character': '人物资产', 'space': '场景资产', 'prop': '物品资产'}
 MANIFEST_PATH = '_校验/manifest.json'
@@ -135,7 +137,7 @@ def verify_package(path):
     require(root.is_dir() and not root.is_symlink()
             and not getattr(os.path, 'isjunction', lambda _: False)(root),
             'package root must be a real directory')
-    for directory in (*ASSET_DIRECTORIES.values(), '分镜板', '_校验'):
+    for directory in (*ASSET_DIRECTORIES.values(), VOICE_DIRECTORY, '分镜板', '_校验'):
         target = root / directory
         require(target.is_dir() and not target.is_symlink(), f'missing package directory: {directory}')
     for entry in root.rglob('*'):
@@ -149,6 +151,9 @@ def verify_package(path):
     require(manifest.get('platform_binding_status') == 'pending', 'invalid platform binding status')
     require(manifest.get('external_result_status') == 'unverified', 'invalid external result status')
     require(type(manifest.get('synthetic')) is bool, 'missing synthetic declaration')
+    require(manifest.get('prompt_reference_policy') == {
+        'scene_declaration_in_video_prompt': False
+    }, 'invalid prompt reference policy')
     require(manifest.get('status') == ('synthetic_package_ready' if manifest['synthetic'] else 'production_package_ready'),
             'package readiness status mismatch')
     profile = manifest.get('platform_profile')
@@ -171,17 +176,22 @@ def verify_package(path):
     actual = {entry.relative_to(root).as_posix() for entry in root.rglob('*') if entry.is_file()}
     require(actual - {MANIFEST_PATH, REPORT_PATH} == set(files), 'package file inventory mismatch')
     image_count = 0
+    audio_count = 0
     texts = {}
     for relative, row in files.items():
         target = package_path(root, relative)
         require(type(row.get('size')) is int and row['size'] > 0 and target.stat().st_size == row['size'],
                 f'file size mismatch: {relative}')
         require(text(row.get('sha256')) and row['sha256'] == file_hash(target), f'file hash mismatch: {relative}')
-        if row.get('role') in ('asset_image', 'board_image'):
+        if row.get('role') in ('asset_image', 'board_image', 'segment_reference_image'):
             details = inspect_image(target)
             image_count += 1
             for key in ('width', 'height', 'format'):
                 require(row.get(key) == details[key], f'image metadata mismatch: {relative}.{key}')
+        elif row.get('role') in ('voice_reference', 'segment_voice_reference'):
+            require(target.suffix.lower() == '.mp3' and row.get('format') == 'mp3',
+                    f'invalid voice payload: {relative}')
+            audio_count += 1
         elif target.suffix == '.txt':
             try:
                 body = target.read_text(encoding='utf-8-sig')
@@ -194,6 +204,31 @@ def verify_package(path):
             raise FlowError(f'unexpected payload format: {relative}')
     for relative, role in (('剧本.txt', 'story'), ('详细分镜.txt', 'storyboard'), ('交付清单.txt', 'delivery_list')):
         require(relative in files and files[relative].get('role') == role, f'missing required text: {relative}')
+
+    voices = _rows(manifest.get('voice_references'), 'voice_references')
+    require(manifest.get('voice_reference_status') in ('provided', 'not_provided'),
+            'invalid voice reference status')
+    if manifest['voice_reference_status'] == 'not_provided':
+        require(not voices, 'voice files must be declared when voice references are provided')
+    voice_index = _index(voices, 'voice_id', 'voice_references')
+    require(len({voice['speaker_id'] for voice in voices}) == len(voices),
+            'duplicate voice speaker')
+    for voice_id, voice in voice_index.items():
+        relative = voice.get('path')
+        require(relative in files and files[relative].get('role') == 'voice_reference',
+                f'missing voice reference: {voice_id}')
+        require(PurePosixPath(relative).parent.as_posix() == VOICE_DIRECTORY,
+                f'voice reference must be in {VOICE_DIRECTORY}: {voice_id}')
+        require(PurePosixPath(relative).stem == voice.get('canonical_name')
+                and PurePosixPath(relative).suffix.lower() == '.mp3',
+                f'voice canonical name mismatch: {voice_id}')
+        require(files[relative]['sha256'] == voice.get('sha256'),
+                f'voice hash mismatch: {voice_id}')
+        _integer(voice.get('duration_ms'), voice_id + '.duration_ms', positive=True)
+        details = inspect_audio(package_path(root, relative))
+        require(details['format'] == voice.get('format')
+                and details['duration_ms'] == voice.get('duration_ms'),
+                f'voice metadata mismatch: {voice_id}')
 
     assets = _rows(manifest.get('assets'), 'assets')
     _index(assets, 'asset_id', 'assets')
@@ -235,6 +270,7 @@ def verify_package(path):
     boards = _index(_rows(manifest.get('boards'), 'boards', nonempty=True), 'board_id', 'boards')
     all_spans = {}
     references_by_segment = {}
+    voice_references_by_segment = {}
     span_sequence = []
     for order, (video_id, segment) in enumerate(segments.items(), 1):
         require(segment.get('order') == order, f'invalid segment order: {video_id}')
@@ -263,16 +299,127 @@ def verify_package(path):
         ref_index = _index(refs, 'reference_key', video_id + '.references')
         for key, ref in ref_index.items():
             relative = ref.get('path')
-            require(relative in files and files[relative].get('role') in ('asset_image', 'board_image'),
+            require(relative in files and files[relative].get('role') in
+                    ('asset_image', 'board_image', 'segment_reference_image'),
                     f'missing segment reference: {video_id}/{key}')
+            require(PurePosixPath(relative).parent.as_posix() == expected_base.rstrip('/'),
+                    f'segment reference must be flat: {video_id}/{key}')
             require(PurePosixPath(relative).stem == ref.get('canonical_name'), f'wrong reference name: {video_id}/{key}')
             require(files[relative]['sha256'] == ref.get('sha256'), f'wrong reference revision: {video_id}/{key}')
             require(text(ref.get('role')), f'missing reference purpose: {video_id}/{key}')
             known = asset_refs.get(key) or boards.get(key)
-            require(known is not None and known.get('path') == relative, f'unknown reference binding: {video_id}/{key}')
-            require(ref['canonical_name'] in prompt and relative in mapping and ref['canonical_name'] in mapping,
-                    f'text/reference mismatch: {video_id}/{key}')
+            source_path = ref.get('source_path')
+            require(known is not None and known.get('path') == source_path, f'unknown reference binding: {video_id}/{key}')
+            expected_role = 'board_image' if key in boards else 'segment_reference_image'
+            require(files[relative].get('role') == expected_role,
+                    f'wrong segment reference role: {video_id}/{key}')
+            is_scene = key in asset_refs and asset_refs[key].get('asset_kind') == 'space'
+            if is_scene:
+                tag_template = (manifest.get('platform_profile') or {}).get('limits', {}).get(
+                    'image_tag_template', '@图片{slot}'
+                )
+                scene_tag = tag_template.format(slot=ref['planned_slot'])
+                require(ref['canonical_name'] not in prompt
+                        and not re.search(re.escape(scene_tag) + r'(?!\d)', prompt),
+                        f'scene declaration must not enter video prompt: {video_id}/{key}')
+                require(relative in mapping and ref['canonical_name'] in mapping,
+                        f'scene mapping missing: {video_id}/{key}')
+            else:
+                require(ref['canonical_name'] in prompt and relative in mapping
+                        and ref['canonical_name'] in mapping,
+                        f'text/reference mismatch: {video_id}/{key}')
+        character_ids = {
+            key.split('.', 1)[0] for key in ref_index if key.startswith('CHAR')
+        }
+        require(segment.get('character_ids') == sorted(character_ids),
+                f'segment character inventory mismatch: {video_id}')
+        expected_scene_keys = {
+            key for key in ref_index
+            if key in asset_refs and asset_refs[key].get('asset_kind') == 'space'
+        }
+        require(set(segment.get('scene_reference_keys', [])) == expected_scene_keys,
+                f'segment scene inventory mismatch: {video_id}')
+        voice_refs = _rows(segment.get('voice_references'), video_id + '.voice_references')
+        dialogue_cues = _rows(segment.get('dialogue_cues'), video_id + '.dialogue_cues')
+        voice_ref_index = _index(voice_refs, 'voice_id', video_id + '.voice_references')
+        cue_ids = set()
+        segment_voice_paths = set()
+        if manifest['voice_reference_status'] == 'provided' and not prompt.startswith('声音参考声明：'):
+            raise FlowError(f'missing voice declaration: {video_id}')
+        header, separator, _ = prompt.partition('素材声明：')
+        require(separator or manifest['voice_reference_status'] == 'not_provided',
+                f'missing image declaration after voice declaration: {video_id}')
+        for voice_id, voice in voice_ref_index.items():
+            known_voice = voice_index.get(voice_id)
+            require(known_voice is not None, f'unknown segment voice: {video_id}/{voice_id}')
+            relative = voice.get('path')
+            require(relative in files and files[relative].get('role') == 'segment_voice_reference',
+                    f'missing segment voice: {video_id}/{voice_id}')
+            require(PurePosixPath(relative).parent.as_posix() == expected_base.rstrip('/'),
+                    f'segment voice must be flat: {video_id}/{voice_id}')
+            require(PurePosixPath(relative).stem == voice.get('canonical_name'),
+                    f'wrong segment voice name: {video_id}/{voice_id}')
+            require(voice.get('source_path') == known_voice.get('path')
+                    and voice.get('sha256') == known_voice.get('sha256'),
+                    f'segment voice source mismatch: {video_id}/{voice_id}')
+            require(files[relative]['sha256'] == voice.get('sha256'),
+                    f'wrong segment voice hash: {video_id}/{voice_id}')
+            require(voice.get('canonical_name') in header
+                    and voice.get('speaker_id') in header and relative in mapping,
+                    f'voice text/mapping mismatch: {video_id}/{voice_id}')
+            segment_voice_paths.add(relative)
+        active_voice_ids = set()
+        for cue in dialogue_cues:
+            cue_id = cue.get('cue_id')
+            require(text(cue_id) and cue_id not in cue_ids,
+                    f'duplicate/invalid dialogue cue: {video_id}')
+            cue_ids.add(cue_id)
+            require(text(cue.get('speaker_id')) and text(cue.get('text')),
+                    f'invalid dialogue cue: {video_id}/{cue_id}')
+            body = prompt.partition('素材声明：')[2]
+            speaker_label = f'[说话人：{cue["speaker_id"]}]'
+            found_fragment = False
+            for fragment in speech_fragments(cue['text']):
+                quoted = f'“{fragment}”'
+                cursor = 0
+                while True:
+                    position = body.find(quoted, cursor)
+                    if position < 0:
+                        break
+                    found_fragment = True
+                    prefix = body[max(0, position - len(speaker_label)):position]
+                    require(prefix == speaker_label,
+                            f'dialogue speaker missing: {video_id}/{cue_id}/{fragment}')
+                    cursor = position + len(quoted)
+            require(found_fragment, f'dialogue quote missing from prompt body: {video_id}/{cue_id}')
+            voice_id = cue.get('voice_id')
+            if voice_id:
+                require(voice_id in voice_ref_index,
+                        f'dialogue voice missing from segment: {video_id}/{cue_id}')
+                active_voice_ids.add(voice_id)
+        expected_voice_ids = active_voice_ids | {
+            voice_id for voice_id, voice in voice_index.items()
+            if voice.get('character_id') in character_ids
+        }
+        require(set(voice_ref_index) == expected_voice_ids,
+                f'segment character voice inventory mismatch: {video_id}')
+        segment_folder = root / expected_base
+        require(not any(entry.is_dir() for entry in segment_folder.iterdir()),
+                f'segment folder must be flat: {video_id}')
+        expected_segment_files = {
+            segment['prompt_path'], segment['mapping_path'],
+            *(ref['path'] for ref in refs),
+            *segment_voice_paths,
+        }
+        actual_segment_files = {
+            entry.relative_to(root).as_posix()
+            for entry in segment_folder.iterdir()
+            if entry.is_file()
+        }
+        require(actual_segment_files == expected_segment_files,
+                f'segment folder inventory mismatch: {video_id}')
         references_by_segment[video_id] = ref_index
+        voice_references_by_segment[video_id] = voice_ref_index
     require(span_sequence == sorted(span_sequence), 'source shot order changed')
     by_shot = defaultdict(list)
     for span in all_spans.values():
@@ -318,11 +465,30 @@ def verify_package(path):
             require(not any(ref['role'] in ('first_frame', 'last_frame') for ref in matching),
                     f'multi-panel board used as frame: {board_id}')
     require(covered == set(all_spans), 'board coverage mismatch')
-    require({row['path'] for row in files.values() if row.get('role') in ('asset_image', 'board_image')} ==
-            {ref['path'] for ref in asset_refs.values()} | {board['path'] for board in boards.values()},
+    image_roles = ('asset_image', 'board_image', 'segment_reference_image')
+    segment_reference_paths = {
+        ref['path']
+        for refs in references_by_segment.values()
+        for ref in refs.values()
+    }
+    require({row['path'] for row in files.values() if row.get('role') in image_roles} ==
+            {ref['path'] for ref in asset_refs.values()}
+            | {board['path'] for board in boards.values()}
+            | segment_reference_paths,
             'unregistered image payload')
+    audio_roles = ('voice_reference', 'segment_voice_reference')
+    segment_voice_paths = {
+        voice['path']
+        for refs in voice_references_by_segment.values()
+        for voice in refs.values()
+    }
+    require({row['path'] for row in files.values() if row.get('role') in audio_roles} ==
+            {voice['path'] for voice in voices} | segment_voice_paths,
+            'unregistered voice payload')
     return {'schema_version': '0.2.0', 'passed': True, 'scope': 'portable_package_mechanical',
-            'files_checked': len(files), 'images_decoded': image_count, 'segments_checked': len(segments),
+            'files_checked': len(files), 'images_decoded': image_count,
+            'voice_references_checked': len(voices), 'audio_files_checked': audio_count,
+            'segments_checked': len(segments),
             'platform_binding_status': 'pending', 'external_result_status': 'unverified',
             'creative_quality_verified': False, 'synthetic': manifest['synthetic'],
             'platform_capacity_checked': limits is not None}
