@@ -9,6 +9,13 @@ metadata:
 
 # 短片剧本
 
+## 动态制作优先规则
+
+在 v0.2 任务中以 video_flow/schemas/v02/story.schema.json 为准，覆盖下面通用协议的秒数示例。场次写 id、scene_goal、action、location、time、characters、dialogue 和整数 duration_ms，不提交 duration_seconds。对白逐句写 speaker_id、text、delivery_note，静默场次使用空列表。完整对白留在剧本，视频阶段把它放回说话动作里。导入剧本保留已知事实和原台词，不重写用户已经定稿的故事。
+
+新创作先读[创意开发与试写](references/创意开发与试写.md)。已给定故事时只诊断，不重复提案。
+
+
 把已批准的短片需求转成由人物行动和选择推动的场景候选。交付是前期文字，不包含拍摄、生图、付费生成、发布或验收签字。身份是主剧本工作者；导演、艺术指导与分镜接收剧本后继续各自的工作。
 
 ## 入口检查

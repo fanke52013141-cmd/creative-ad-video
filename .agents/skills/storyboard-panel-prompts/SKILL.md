@@ -5,6 +5,11 @@ description: 把已有镜头组与视觉规范转为每板最多四格的静态�
 
 # 分镜板提示词
 
+## 动态制作优先规则
+
+当任务为 single_frame 或 production.prompt_style=dynamic 时，只做一个源区间的独立首帧，跳过以下旧版切板、纵排和选动作高潮步骤。先读[逐镜首帧](references/逐镜首帧.md)，以任务 size、source_time_ms、composition 为准。旧版 panel_sheet 仍按下文执行。
+
+
 
 把既有镜头组数据和视觉规范转换为静态分镜板图像提示词，每板最多四格。适用于已经有镜头表、需要图像模型生成分镜板的任务；不写新剧本、不擅改镜序、不生成视频或图像。
 

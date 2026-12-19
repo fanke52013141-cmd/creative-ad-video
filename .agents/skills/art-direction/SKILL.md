@@ -10,6 +10,11 @@ metadata:
 
 # 写实艺术指导（视觉开发总监方法）
 
+## 动态制作优先规则
+
+在确定美术规则前先读[导演阐述](references/导演阐述.md)，将导演判断作为 style.items 内有 id、axis、rule、story_reason 的可执行条目传给分镜。优先确定观众视角、信息揭示顺序、人物走位、表演基调和声音动机。不能只列色板和镜头术语。
+
+
 先读任务包及项目docs/contracts.md。输入仅来自packet.inputs；输出在packet.output_root下candidate.json和receipt.json，top-level task_id/type/items或review结构必须符合契约。缺输入返回needs_input，不写空候选。
 
 ## 输出契约（本仓库，不可更改）

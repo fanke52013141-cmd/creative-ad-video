@@ -16,4 +16,6 @@ This repository contains the general video execution standard and the inherited 
 - Keep real runs out of git; tests and committed examples use synthetic inputs.
 
 Verification: `python -m unittest discover -s tests -v`; `python -m video_flow doctor`.
+For new production runs use config/production.example.yaml and docs/contracts-v02.md. Under dynamic mode, use each shot's independent opening frame. Bind frames, supplemental people/props and available voice samples once in the header. Do not repeat static details or tags in the action. Keep dialogue and sound inline. Specify motivated cuts within a multi-shot segment. Export just the prompt and consumed media in each V folder. Preserve earlier locked runs.
+
 Legacy restrictions are documented in docs/legacy-advertising-rules.md.

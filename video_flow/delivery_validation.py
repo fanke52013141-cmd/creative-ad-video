@@ -151,9 +151,16 @@ def verify_package(path):
     require(manifest.get('platform_binding_status') == 'pending', 'invalid platform binding status')
     require(manifest.get('external_result_status') == 'unverified', 'invalid external result status')
     require(type(manifest.get('synthetic')) is bool, 'missing synthetic declaration')
-    require(manifest.get('prompt_reference_policy') == {
+    dynamic = manifest.get('prompt_style') == 'dynamic'
+    expected_reference_policy = ({
+        'scene_declaration_in_video_prompt': False,
+        'storyboard_declarations_at_prompt_start': True,
+        'segment_mapping_file': False,
+    } if dynamic else {
         'scene_declaration_in_video_prompt': False
-    }, 'invalid prompt reference policy')
+    })
+    require(manifest.get('prompt_reference_policy') == expected_reference_policy,
+            'invalid prompt reference policy')
     require(manifest.get('status') == ('synthetic_package_ready' if manifest['synthetic'] else 'production_package_ready'),
             'package readiness status mismatch')
     profile = manifest.get('platform_profile')
@@ -231,7 +238,7 @@ def verify_package(path):
                 f'voice metadata mismatch: {voice_id}')
 
     assets = _rows(manifest.get('assets'), 'assets')
-    _index(assets, 'asset_id', 'assets')
+    assets_by_id = _index(assets, 'asset_id', 'assets')
     asset_refs = {}
     for asset in assets:
         require(asset.get('kind') in ASSET_DIRECTORIES, f'unknown asset category: {asset.get("asset_id")}')
@@ -266,6 +273,8 @@ def verify_package(path):
     for order, shot in enumerate(shots.values(), 1):
         _integer(shot.get('duration_ms'), shot['shot_id'], positive=True)
         require(shot.get('order') == order and text(shot.get('scene_id')), f'invalid shot order/scene: {shot["shot_id"]}')
+        require(isinstance(shot.get('asset_bindings', []), list),
+                f'invalid asset bindings: {shot["shot_id"]}')
     segments = _index(_rows(manifest.get('segments'), 'segments', nonempty=True), 'video_id', 'segments')
     boards = _index(_rows(manifest.get('boards'), 'boards', nonempty=True), 'board_id', 'boards')
     all_spans = {}
@@ -277,21 +286,31 @@ def verify_package(path):
         _check_timeline(segment, shots, all_spans)
         if limits is not None:
             require(segment.get('mode') == profile['selected_mode'], f'segment platform mode mismatch: {video_id}')
-            require(limits['min_duration_ms'] <= segment['generation_duration_ms'] <= limits['max_duration_ms'],
+            continuous_take = segment.get('generation_style') == 'continuous_take'
+            capacity = (limits.get('max_continuous_take_duration_ms', limits['max_duration_ms'])
+                        if continuous_take else limits['max_duration_ms'])
+            require(limits['min_duration_ms'] <= segment['generation_duration_ms'] <= capacity,
                     f'segment exceeds platform duration capacity: {video_id}')
+            if continuous_take:
+                require(len(segment['source_spans']) == 1,
+                        f'continuous take must cover one source shot: {video_id}')
             require(limits['supports_multi_shot'] or len(segment['source_spans']) == 1,
                     f'multi-shot mode unsupported: {video_id}')
         require(len({shots[span['shot_id']]['scene_id'] for span in segment['source_spans']}) == 1,
                 f'segment crosses scenes: {video_id}')
         span_sequence.extend((shots[span['shot_id']]['order'], span['source_start_ms']) for span in segment['source_spans'])
         expected_base = f'分镜板/{video_id}/'
-        for field, suffix, role in (('prompt_path', '_视频提示词.txt', 'video_prompt'),
-                                    ('mapping_path', '_参考图映射.txt', 'reference_mapping')):
+        required_segment_files = [('prompt_path', '_视频提示词.txt', 'video_prompt')]
+        if not dynamic:
+            required_segment_files.append(('mapping_path', '_参考图映射.txt', 'reference_mapping'))
+        for field, suffix, role in required_segment_files:
             relative = segment.get(field)
             require(relative == expected_base + video_id + suffix and relative in texts
                     and files[relative].get('role') == role, f'missing {field}: {video_id}')
         prompt = texts[segment['prompt_path']]
-        mapping = texts[segment['mapping_path']]
+        mapping = texts.get(segment.get('mapping_path'), '')
+        if dynamic:
+            require('mapping_path' not in segment, f'dynamic segment cannot include mapping file: {video_id}')
         refs = _rows(segment.get('references'), video_id + '.references')
         if limits is not None:
             require(len(refs) <= limits['max_images'], f'reference images exceed platform capacity: {video_id}')
@@ -304,7 +323,10 @@ def verify_package(path):
                     f'missing segment reference: {video_id}/{key}')
             require(PurePosixPath(relative).parent.as_posix() == expected_base.rstrip('/'),
                     f'segment reference must be flat: {video_id}/{key}')
-            require(PurePosixPath(relative).stem == ref.get('canonical_name'), f'wrong reference name: {video_id}/{key}')
+            stem = ref.get('canonical_name')
+            if dynamic:
+                stem = f"{ref['planned_slot']:02d}_{stem}"
+            require(PurePosixPath(relative).stem == stem, f'wrong reference name: {video_id}/{key}')
             require(files[relative]['sha256'] == ref.get('sha256'), f'wrong reference revision: {video_id}/{key}')
             require(text(ref.get('role')), f'missing reference purpose: {video_id}/{key}')
             known = asset_refs.get(key) or boards.get(key)
@@ -314,6 +336,9 @@ def verify_package(path):
             require(files[relative].get('role') == expected_role,
                     f'wrong segment reference role: {video_id}/{key}')
             is_scene = key in asset_refs and asset_refs[key].get('asset_kind') == 'space'
+            if dynamic:
+                require(not is_scene, f'dynamic prompt cannot bind a scene reference: {video_id}/{key}')
+                continue
             if is_scene:
                 tag_template = (manifest.get('platform_profile') or {}).get('limits', {}).get(
                     'image_tag_template', '@图片{slot}'
@@ -328,9 +353,16 @@ def verify_package(path):
                 require(ref['canonical_name'] in prompt and relative in mapping
                         and ref['canonical_name'] in mapping,
                         f'text/reference mismatch: {video_id}/{key}')
-        character_ids = {
+        character_ids = ({
+            binding.get('asset_id')
+            for span in segment['source_spans']
+            for binding in shots[span['shot_id']].get('asset_bindings', [])
+            if assets_by_id.get(binding.get('asset_id'), {}).get('kind') == 'character'
+        } if dynamic else {
             key.split('.', 1)[0] for key in ref_index if key.startswith('CHAR')
-        }
+        })
+        require(all(text(value) for value in character_ids),
+                f'invalid segment character inventory: {video_id}')
         require(segment.get('character_ids') == sorted(character_ids),
                 f'segment character inventory mismatch: {video_id}')
         expected_scene_keys = {
@@ -339,16 +371,64 @@ def verify_package(path):
         }
         require(set(segment.get('scene_reference_keys', [])) == expected_scene_keys,
                 f'segment scene inventory mismatch: {video_id}')
+        if dynamic:
+            declarations = _rows(segment.get('storyboard_declarations'),
+                                 video_id + '.storyboard_declarations', nonempty=True)
+            expected_shots = [span['shot_id'] for span in segment['source_spans']]
+            require([row.get('shot_id') for row in declarations] == expected_shots,
+                    f'storyboard declaration coverage/order mismatch: {video_id}')
+            require([row.get('planned_slot') for row in declarations] == list(range(1, len(declarations) + 1)),
+                    f'storyboard declarations must lead upload order: {video_id}')
+            board_refs = []
+            for declaration, source_span in zip(declarations, segment['source_spans']):
+                key = declaration.get('reference_key')
+                require(key in boards and key in ref_index, f'unknown storyboard declaration: {video_id}/{key}')
+                panels = boards[key].get('panels')
+                require(isinstance(panels, list) and len(panels) == 1
+                        and panels[0].get('span_id') == source_span['span_id'],
+                        f'first frame binding mismatch: {video_id}/{key}')
+                ref = ref_index[key]
+                require(declaration.get('planned_slot') == ref.get('planned_slot')
+                        and declaration.get('canonical_name') == ref.get('canonical_name'),
+                        f'storyboard declaration binding mismatch: {video_id}/{key}')
+                board_refs.append(ref)
+            tag_template = (manifest.get('platform_profile') or {}).get('limits', {}).get(
+                'image_tag_template', '@图片{slot}'
+            )
+            require(tag_template == '@图片{slot}', f'dynamic prompt tag template unsupported: {video_id}')
+            expected_line = '，'.join(
+                f'分镜{index}@图片{ref["planned_slot"]}' for index, ref in enumerate(board_refs, 1)
+            )
+            header, separator, body = prompt.partition('\n\n')
+            require(separator and header.splitlines()[0] == expected_line,
+                    f'invalid storyboard declaration line: {video_id}')
+            require(not re.search(r'@图片\d+', body),
+                    f'dynamic prompt body repeats image references: {video_id}')
+            require(not re.search(r'@声音\d+', body),
+                    f'dynamic prompt body repeats voice references: {video_id}')
+            declared_keys = {row['reference_key'] for row in declarations}
+            supplement_refs = [ref for ref in refs if ref['reference_key'] not in declared_keys]
+            if supplement_refs:
+                expected_supplement = '，'.join(
+                    f'{ref.get("display_name", ref["canonical_name"])}@图片{ref["planned_slot"]}'
+                    for ref in supplement_refs
+                )
+                require(expected_supplement in header.splitlines()[1:],
+                        f'missing supplementary image declaration: {video_id}')
         voice_refs = _rows(segment.get('voice_references'), video_id + '.voice_references')
         dialogue_cues = _rows(segment.get('dialogue_cues'), video_id + '.dialogue_cues')
         voice_ref_index = _index(voice_refs, 'voice_id', video_id + '.voice_references')
         cue_ids = set()
         segment_voice_paths = set()
-        if manifest['voice_reference_status'] == 'provided' and not prompt.startswith('声音参考声明：'):
-            raise FlowError(f'missing voice declaration: {video_id}')
-        header, separator, _ = prompt.partition('素材声明：')
-        require(separator or manifest['voice_reference_status'] == 'not_provided',
-                f'missing image declaration after voice declaration: {video_id}')
+        if dynamic:
+            header, separator, body = prompt.partition('\n\n')
+            require(separator, f'missing dynamic prompt header: {video_id}')
+        else:
+            if manifest['voice_reference_status'] == 'provided' and not prompt.startswith('声音参考声明：'):
+                raise FlowError(f'missing voice declaration: {video_id}')
+            header, separator, body = prompt.partition('素材声明：')
+            require(separator or manifest['voice_reference_status'] == 'not_provided',
+                    f'missing image declaration after voice declaration: {video_id}')
         for voice_id, voice in voice_ref_index.items():
             known_voice = voice_index.get(voice_id)
             require(known_voice is not None, f'unknown segment voice: {video_id}/{voice_id}')
@@ -357,17 +437,41 @@ def verify_package(path):
                     f'missing segment voice: {video_id}/{voice_id}')
             require(PurePosixPath(relative).parent.as_posix() == expected_base.rstrip('/'),
                     f'segment voice must be flat: {video_id}/{voice_id}')
-            require(PurePosixPath(relative).stem == voice.get('canonical_name'),
-                    f'wrong segment voice name: {video_id}/{voice_id}')
+            stem = voice.get('canonical_name')
+            if dynamic:
+                stem = f'{len(segment_voice_paths)+1:02d}_{stem}'
+            require(PurePosixPath(relative).stem == stem, f'wrong segment voice name: {video_id}/{voice_id}')
             require(voice.get('source_path') == known_voice.get('path')
                     and voice.get('sha256') == known_voice.get('sha256'),
                     f'segment voice source mismatch: {video_id}/{voice_id}')
             require(files[relative]['sha256'] == voice.get('sha256'),
                     f'wrong segment voice hash: {video_id}/{voice_id}')
-            require(voice.get('canonical_name') in header
-                    and voice.get('speaker_id') in header and relative in mapping,
-                    f'voice text/mapping mismatch: {video_id}/{voice_id}')
+            if dynamic:
+                voice_slot = len(segment_voice_paths) + 1
+                require(f'{voice.get("speaker_id")}@声音{voice_slot}' in header,
+                        f'voice declaration missing: {video_id}/{voice_id}')
+            else:
+                require(voice.get('canonical_name') in header
+                        and voice.get('speaker_id') in header and relative in mapping,
+                        f'voice text/mapping mismatch: {video_id}/{voice_id}')
             segment_voice_paths.add(relative)
+        if dynamic:
+            lines = [expected_line]
+            if supplement_refs:
+                lines.append(expected_supplement)
+            if voice_refs:
+                lines.append('，'.join(f"{voice['speaker_id']}@声音{i}" for i, voice in enumerate(voice_refs, 1)))
+            require(header.splitlines() == lines and '@' not in body and '[说话人' not in body,
+                    f'invalid or repeated dynamic declarations: {video_id}')
+            captions = re.findall(r'【([^｜】]+)｜([^｜】]+)', body)
+            expected = []
+            n = 0
+            for row in segment['timeline']:
+                if 'span_id' in row:
+                    n += 1
+                expected.append((f"{row['local_start_ms']/1000:g}–{row['local_end_ms']/1000:g}秒",
+                                 f'分镜{n}' if 'span_id' in row else '补时'))
+            require(captions == expected, f'prompt time or shot order mismatch: {video_id}')
         active_voice_ids = set()
         for cue in dialogue_cues:
             cue_id = cue.get('cue_id')
@@ -376,7 +480,12 @@ def verify_package(path):
             cue_ids.add(cue_id)
             require(text(cue.get('speaker_id')) and text(cue.get('text')),
                     f'invalid dialogue cue: {video_id}/{cue_id}')
-            body = prompt.partition('素材声明：')[2]
+            if dynamic:
+                fragments = [s.strip() for s in re.split(r'(?<=[。！？])|(?<=——)|(?<=…)', cue['text']) if s.strip()]
+                require(cue['text'] in body or (fragments and all(s in body for s in fragments)),
+                        f'incomplete inline dialogue: {video_id}/{cue_id}')
+            else:
+                body = prompt.partition('素材声明：')[2]
             speaker_label = f'[说话人：{cue["speaker_id"]}]'
             found_fragment = False
             for fragment in speech_fragments(cue['text']):
@@ -387,9 +496,10 @@ def verify_package(path):
                     if position < 0:
                         break
                     found_fragment = True
-                    prefix = body[max(0, position - len(speaker_label)):position]
-                    require(prefix == speaker_label,
-                            f'dialogue speaker missing: {video_id}/{cue_id}/{fragment}')
+                    if not dynamic:
+                        prefix = body[max(0, position - len(speaker_label)):position]
+                        require(prefix == speaker_label,
+                                f'dialogue speaker missing: {video_id}/{cue_id}/{fragment}')
                     cursor = position + len(quoted)
             require(found_fragment, f'dialogue quote missing from prompt body: {video_id}/{cue_id}')
             voice_id = cue.get('voice_id')
@@ -407,10 +517,12 @@ def verify_package(path):
         require(not any(entry.is_dir() for entry in segment_folder.iterdir()),
                 f'segment folder must be flat: {video_id}')
         expected_segment_files = {
-            segment['prompt_path'], segment['mapping_path'],
+            segment['prompt_path'],
             *(ref['path'] for ref in refs),
             *segment_voice_paths,
         }
+        if not dynamic:
+            expected_segment_files.add(segment['mapping_path'])
         actual_segment_files = {
             entry.relative_to(root).as_posix()
             for entry in segment_folder.iterdir()
@@ -456,6 +568,10 @@ def verify_package(path):
             require(span is not None and span['video_id'] == video_id, f'wrong board span: {board_id}')
             moment = _integer(panel.get('source_time_ms'), board_id + '.source_time')
             require(span['source_start_ms'] <= moment < span['source_end_ms'], f'board moment outside span: {board_id}')
+            if dynamic:
+                require(board['kind'] == 'single_frame' and panel['span_id'] not in covered
+                        and panel.get('frame_role') == 'first_frame' and moment == span['source_start_ms'],
+                        f'invalid dynamic first frame: {board_id}')
             covered.add(panel['span_id'])
             panel_order.append((local_order[panel['span_id']], moment))
         require(panel_order == sorted(panel_order), f'board panel order changed: {board_id}')

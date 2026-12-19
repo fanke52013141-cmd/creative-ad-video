@@ -44,6 +44,9 @@ def validate_and_render(candidate, spec, mode=None):
     require(candidate.get('duration_ms') == segment['generation_duration_ms'], 'prompt duration mismatch')
     require(candidate.get('mode') == segment['mode'], 'prompt mode mismatch')
     require(candidate.get('references') == references, 'prompt references differ from task bindings')
+    if mode.get('prompt_style') == 'dynamic':
+        from .dynamic_prompts import render_dynamic
+        return render_dynamic(candidate, segment, references, mode)
     require(text(candidate.get('global_setting')), 'prompt requires global_setting')
     require(text(candidate.get('audio')) and text(candidate.get('constraints')), 'prompt requires audio and constraints')
     # Deferred audio is still part of the handoff and must not hide invalid refs.

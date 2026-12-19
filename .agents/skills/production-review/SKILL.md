@@ -8,6 +8,11 @@ metadata:
 
 # 独立视觉与生产验收
 
+## 动态制作优先规则
+
+按任务要求读[视觉连续性与视频提示词审核](references/视觉连续性与视频提示词审核.md)。输出 criteria 名称精确对应 packet.review_criteria。动态正文只动不复述，审核前必须查看实际首帧。
+
+
 先读任务包及项目docs/contracts.md。输入仅来自packet.inputs；输出在packet.output_root下candidate.json和receipt.json，top-level task_id/type/items或review结构必须符合契约。缺输入返回needs_input，不写空候选。
 
 ## 方法与判断
@@ -17,10 +22,10 @@ criteria的英文name必须逐项、无重复地等于packet.review_criteria，�
 
 v0.2按目标扩展具体检查：
 
-- production_plan：逐V核对源镜区间无删减、顺序不变、时间完整、补时明确；每板最多四格，格序与关键时刻可解释；single_frame用途合法；人物/场景/物品引用来自已接受资产。程序覆盖通过之后，仍判断动作边界与声音承接是否合理。
+- production_plan：逐V核对源镜区间无删减、顺序不变、时间完整、补时明确；动态模式每源镜有独立 first_frame，且只表现起始状态。核对 adaptive、independent、continuous_take 与 continuity_group 是否按制作风险使用，continuous_take 是否为单源镜且未越过45秒，multi_shot_reference 是否未越过30秒。人物/场景/物品引用来自已接受资产，每条绑定均有 visible_in_first_frame 布尔值。
 - asset_media：实际逐图查看，比较任务中的资产外观锚点、状态、视图、关键物品形制和视觉规范；图片存在、解码与hash通过只证明文件有效。任何未看图项不能标视觉通过。
 - board_media：实际查看每张板图及必要资产参考图；按panel核对镜序、定格动作、角色外貌与服装、物品持有者/形制、空间轴线、光源位置。板图不够辨认关键内容时指出具体board_id/panel_id，不以整体氛围相似放行。
-- video_prompts：按V核对source_spans与结构化timeline、已渲染正文、规范名称/上传映射和参考用途；确认动作起止、接触反馈、主运镜、声音归属与承接。指定对白原文、字幕和音乐选择不得被通用禁词模板删除。多格板不能暗作首帧，计划上传位不能写成已完成上传。
+- video_prompts：按V核对source_spans与结构化timeline、已渲染正文和实际参考用途；确认 action 只描述首帧后的动态，台词、语气、动作、反应及同步音效是否同处，camera 是否只写主运镜，sound 是否仅作审核摘要。相邻不同源镜必须在前一行有实际 transition，连续长镜不得出现切镜。检查头部是否一次性声明分镜、补充人物/关键物件和声音，正文是否没有 @ 标签或占位符。指定对白原文、字幕和音乐选择不得被通用禁词模板删除。
 
 收到真实图片、音视频时，先确认有工具实际读取；没有读取工具或关键图无法打开，返回needs_input并说明具体文件与影响，不提交pass候选。只读任务明确需要的目标及上游参考，不浏览无关run历史。视觉证据至少记录具体文件或reference_key、实际SHA256及可观察特征；可放候选附加字段observations，criterion.evidence仍需直接定位。没有看视频就不声称生成后无串脸、无穿模或动作准确。
 P0为引用对象错误、事实矛盾或整体不可执行；P1为关键约束遗漏、身份/空间连续性破坏或主要声画功能缺失；P2为可改善的表达。pass必须无P0/P1且所有criteria≥3。发现问题交原作者修订，本任务不直接改产物。

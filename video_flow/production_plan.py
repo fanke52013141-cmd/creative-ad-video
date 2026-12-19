@@ -33,14 +33,93 @@ def _shots(storyboard):
     return result
 
 
-def _limits(platform):
+def _prompt_style(platform, prompt_style):
+    if prompt_style is None:
+        require(isinstance(platform, dict), 'platform must be an object')
+        prompt_style = platform.get('prompt_style', 'legacy')
+    require(prompt_style in {'legacy', 'dynamic'}, 'prompt_style must be legacy or dynamic')
+    return prompt_style
+
+
+def _limits(platform, *, prompt_style='legacy'):
     require(isinstance(platform, dict), 'platform must be an object')
     low, high = platform.get('min_duration_ms'), platform.get('max_duration_ms')
     require(_integer(low, 1) and _integer(high, 1) and low <= high,
             'platform requires explicit positive min/max_duration_ms')
     require(type(platform.get('supports_multi_shot')) is bool,
             'platform requires explicit supports_multi_shot')
+    if prompt_style == 'dynamic':
+        max_images = platform.get('max_images')
+        require(_integer(max_images, 1), 'dynamic profile requires positive max_images')
+        continuous = platform.get('max_continuous_take_duration_ms')
+        require(_integer(continuous, high) and continuous >= high,
+                'dynamic profile requires max_continuous_take_duration_ms at least max_duration_ms')
     return low, high, platform['supports_multi_shot']
+
+
+def _dynamic_mode(shot):
+    """Return the author-selected generation treatment for one source shot.
+
+    These are planning hints from the director, rather than claims about a video
+    model.  The default remains ``adaptive`` so adjacent simple shots in the same
+    scene can share one request.  ``independent`` is for high-risk product,
+    hand, or performance shots.  A ``continuous_take`` is one authored shot and
+    may use the provider's longer one-take duration limit.
+    """
+    mode = shot.get('generation_mode', 'adaptive')
+    require(mode in {'adaptive', 'independent', 'continuous_take'},
+            f"{shot['shot_id']}: invalid generation_mode")
+    if shot.get('force_independent') is not None:
+        require(type(shot['force_independent']) is bool,
+                f"{shot['shot_id']}: force_independent must be boolean")
+        if shot['force_independent']:
+            mode = 'independent'
+    return mode
+
+
+def _dynamic_groups(pieces, platform, low, high, target):
+    """Minimize requests, then continuity breaks, padding and target overrun.
+
+    Work backwards so a near-full first group need not strand a two-second
+    reaction or split a dialogue exchange unnecessarily. A source split always
+    starts a fresh request. No camera motion is inferred across a cut.
+    """
+    count = len(pieces)
+    best = {count: (0, 0, 0, 0)}
+    following = {}
+    for i in range(count - 1, -1, -1):
+        first = pieces[i]['shot']
+        mode = _dynamic_mode(first)
+        limit = platform['max_continuous_take_duration_ms'] if mode == 'continuous_take' else high
+        total = 0
+        extras = set()
+        for j in range(i, count):
+            part = pieces[j]
+            shot = part['shot']
+            if j > i and (mode != 'adaptive' or _dynamic_mode(shot) != 'adaptive'
+                          or not platform['supports_multi_shot'] or part['start'] > 0
+                          or first['scene_id'] != shot['scene_id']):
+                break
+            total += part['end'] - part['start']
+            extras.update(_supplemental_references(shot))
+            if total > limit or j - i + 1 + len(extras) > platform['max_images']:
+                break
+            end = j + 1
+            group = shot.get('continuity_group')
+            breaks = int(bool(group) and end < count and
+                         pieces[end]['shot'].get('continuity_group') == group)
+            cost = (1, breaks, max(0, low - total), max(0, total - target))
+            score = tuple(a + b for a, b in zip(cost, best[end]))
+            if i not in best or score <= best[i]:
+                best[i], following[i] = score, end
+            if total >= target and not group:
+                break
+        require(i in following, f"needs_input: {first['shot_id']} exceeds image or time capacity")
+    groups, i = [], 0
+    while i < count:
+        groups.append(pieces[i:following[i]])
+        i = following[i]
+    return groups
 
 
 def _split_shot(shot, high):
@@ -69,6 +148,13 @@ def _references(shot):
     return refs
 
 
+def _supplemental_references(shot):
+    refs = shot.get('supplemental_reference_keys', [])
+    require(isinstance(refs, list) and all(text(x) for x in refs),
+            f"{shot['shot_id']}: supplemental_reference_keys must be strings")
+    return refs
+
+
 def _boundary_state(shot, time):
     if time == 0:
         return shot.get('start_state', '')
@@ -81,14 +167,16 @@ def _boundary_state(shot, time):
 
 
 def build_production_plan(storyboard, platform, *, target_duration_ms=None,
-                          max_panels=4, allow_padding=True):
+                          max_panels=4, allow_padding=True, prompt_style=None):
     """Group adjacent source spans without crossing scenes or inventing action.
 
     target_duration_ms is a preference, not a new platform capacity. It closes a
     group once reached, but a short group may grow to reach the platform minimum.
     """
+    prompt_style = _prompt_style(platform, prompt_style)
+    dynamic = prompt_style == 'dynamic'
     shots = _shots(storyboard)
-    low, high, multi = _limits(platform)
+    low, high, multi = _limits(platform, prompt_style=prompt_style)
     require(_integer(max_panels, 1) and max_panels <= 4, 'max_panels must be 1..4')
     require(type(allow_padding) is bool, 'allow_padding must be boolean')
     target = high if target_duration_ms is None else target_duration_ms
@@ -97,22 +185,30 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
     require(text(mode), 'platform mode must be nonempty')
     pieces = []
     for shot in shots:
-        for start, end in _split_shot(shot, high):
+        split_limit = (platform['max_continuous_take_duration_ms']
+                       if dynamic and _dynamic_mode(shot) == 'continuous_take' else high)
+        if dynamic and _dynamic_mode(shot) == 'continuous_take':
+            require(shot['duration_ms'] <= split_limit, f"{shot['shot_id']} exceeds capacity for one continuous take")
+        for start, end in _split_shot(shot, split_limit):
             pieces.append({'shot': shot, 'start': start, 'end': end})
-    groups, current, total = [], [], 0
-    for piece in pieces:
-        duration = piece['end'] - piece['start']
-        if current and (current[-1]['shot']['scene_id'] != piece['shot']['scene_id'] or
-                        not multi or total + duration > high or total >= target):
+    if dynamic:
+        groups = _dynamic_groups(pieces, platform, low, high, target)
+    else:
+        groups, current, total = [], [], 0
+        for piece in pieces:
+            duration = piece['end'] - piece['start']
+            if current and (current[-1]['shot']['scene_id'] != piece['shot']['scene_id'] or
+                            not multi or total + duration > high or total >= target):
+                groups.append(current)
+                current, total = [], 0
+            current.append(piece)
+            total += duration
+        if current:
             groups.append(current)
-            current, total = [], 0
-        current.append(piece)
-        total += duration
-    if current:
-        groups.append(current)
     segments, boards, span_counter = [], [], 0
     for order, group in enumerate(groups, 1):
         video_id = f'V{order:03d}'
+        is_continuous_take = dynamic and _dynamic_mode(group[0]['shot']) == 'continuous_take'
         segment = {'video_id': video_id, 'order': order, 'mode': mode,
                    'scene_id': group[0]['shot']['scene_id'], 'source_spans': [],
                    'generation_duration_ms': 0, 'timeline': [], 'padding': [],
@@ -123,6 +219,9 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
                                       'source_time_ms': group[-1]['end'],
                                       'state': _boundary_state(group[-1]['shot'], group[-1]['end'])},
                    'reference_keys': []}
+        if dynamic:
+            segment['generation_style'] = 'continuous_take' if is_continuous_take else 'multi_shot'
+            segment['first_frame_reference_count'] = 0
         panels = []
         for piece in group:
             span_counter += 1
@@ -137,9 +236,14 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
                                         'local_end_ms': segment['generation_duration_ms']})
             refs = _references(shot)
             segment['reference_keys'] = list(dict.fromkeys(segment['reference_keys'] + refs))
+            if dynamic and start > 0:
+                require(text(_boundary_state(shot, start)),
+                        f"needs_input: {shot['shot_id']} needs split_states[{start!s}] for a continuation first frame")
             panels.append({'panel_id': f'PANEL{span_counter:04d}', 'span_id': span_id,
-                           'source_time_ms': start, 'frame_role': 'keyframe',
-                           'composition': shot.get('action', ''), 'reference_keys': refs})
+                           'source_time_ms': start,
+                           'frame_role': 'first_frame' if dynamic else 'keyframe',
+                           'composition': _boundary_state(shot, start) if dynamic else shot.get('action', ''),
+                           'reference_keys': refs})
         if segment['generation_duration_ms'] < low:
             require(allow_padding, f'needs_input: {video_id} shorter than platform minimum; padding disabled')
             gap = low - segment['generation_duration_ms']
@@ -150,21 +254,34 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
                                         'local_start_ms': segment['generation_duration_ms'], 'local_end_ms': low})
             segment['generation_duration_ms'] = low
         segments.append(segment)
-        for offset in range(0, len(panels), max_panels):
-            block = panels[offset:offset+max_panels]
-            boards.append({'board_id': f'SB{len(boards)+1:03d}', 'video_id': video_id,
-                           'kind': 'panel_sheet', 'layout': 'ordered',
-                           'reading_order': [p['panel_id'] for p in block], 'panels': block,
-                           'reference_keys': list(dict.fromkeys(ref for p in block for ref in p['reference_keys']))})
+        if dynamic:
+            for panel in panels:
+                panel['reference_policy'] = 'upload_first_frame'
+                segment['first_frame_reference_count'] += 1
+                boards.append({'board_id': f'SB{len(boards)+1:03d}', 'video_id': video_id,
+                               'kind': 'single_frame', 'layout': 'single',
+                               'reading_order': [panel['panel_id']], 'panels': [panel],
+                               'reference_keys': list(panel['reference_keys'])})
+        else:
+            for offset in range(0, len(panels), max_panels):
+                block = panels[offset:offset+max_panels]
+                boards.append({'board_id': f'SB{len(boards)+1:03d}', 'video_id': video_id,
+                               'kind': 'panel_sheet', 'layout': 'ordered',
+                               'reading_order': [p['panel_id'] for p in block], 'panels': block,
+                               'reference_keys': list(dict.fromkeys(ref for p in block for ref in p['reference_keys']))})
     result = {'schema_version': '0.2.0', 'type': 'production_plan', 'segments': segments, 'boards': boards}
-    validate_production_plan(result, storyboard, platform, max_panels=max_panels)
+    validate_production_plan(result, storyboard, platform, max_panels=max_panels,
+                             prompt_style=prompt_style)
     return result
 
 
-def validate_production_plan(plan, storyboard, platform, *, max_panels=4):
+def validate_production_plan(plan, storyboard, platform, *, max_panels=4,
+                             prompt_style=None):
     """Reject missing/overlapping source coverage, time gaps and unusable boards."""
+    prompt_style = _prompt_style(platform, prompt_style)
+    dynamic = prompt_style == 'dynamic'
     shots = _shots(storyboard)
-    low, high, multi = _limits(platform)
+    low, high, multi = _limits(platform, prompt_style=prompt_style)
     require(_integer(max_panels, 1) and max_panels <= 4, 'max_panels must be 1..4')
     require(isinstance(plan, dict) and plan.get('type') == 'production_plan' and
             plan.get('schema_version') == '0.2.0', 'expected v0.2 production_plan')
@@ -182,7 +299,13 @@ def validate_production_plan(plan, storyboard, platform, *, max_panels=4):
         require(text(segment.get('mode')), f'{video_id}: mode required')
         require(segment['mode'] == platform.get('mode', 'reference'), f'{video_id}: mode differs from profile')
         duration = segment.get('generation_duration_ms')
-        require(_integer(duration, 1) and low <= duration <= high, f'{video_id}: duration outside platform limits')
+        style = segment.get('generation_style', 'legacy')
+        if dynamic:
+            require(style in {'multi_shot', 'continuous_take'}, f'{video_id}: dynamic generation_style required')
+            upper = platform['max_continuous_take_duration_ms'] if style == 'continuous_take' else high
+        else:
+            upper = high
+        require(_integer(duration, 1) and low <= duration <= upper, f'{video_id}: duration outside platform limits')
         source = segment.get('source_spans')
         require(isinstance(source, list) and source, f'{video_id}: source_spans required')
         require(multi or len(source) == 1, f'{video_id}: profile does not permit multiple source spans')
@@ -205,6 +328,22 @@ def validate_production_plan(plan, storyboard, platform, *, max_panels=4):
             sequence.append((shot_map[shot_id]['order'], start))
             spans[sid] = dict(span, video_id=video_id)
             local_spans[sid] = end-start
+        if dynamic:
+            originals = [shot_map[span['shot_id']] for span in source]
+            modes = [_dynamic_mode(shot) for shot in originals]
+            require((style == 'continuous_take') == (modes == ['continuous_take']),
+                    f'{video_id}: wrong continuous take treatment')
+            require(len(source) == 1 or all(m == 'adaptive' for m in modes),
+                    f'{video_id}: cannot combine protected shots')
+            if style == 'continuous_take':
+                require(source[0]['source_start_ms'] == 0 and
+                        source[0]['source_end_ms'] == originals[0]['duration_ms'],
+                        f'{video_id}: cannot cut a continuous take')
+            require(len(source) == segment.get('first_frame_reference_count'),
+                    f'{video_id}: wrong number of first frames')
+            extras = {k for shot in originals for k in _supplemental_references(shot)}
+            require(len(source) + len(extras) <= platform['max_images'],
+                    f'{video_id}: source frames and assets exceed image capacity')
         require(len(scene_ids) == 1, f'{video_id}: segment cannot cross scenes')
         if 'scene_id' in segment:
             require(segment['scene_id'] in scene_ids, f'{video_id}: wrong scene_id')
@@ -291,6 +430,12 @@ def validate_production_plan(plan, storyboard, platform, *, max_panels=4):
             role = panel.get('frame_role')
             require(role in {'keyframe','first_frame','last_frame'}, f'{pid}: invalid frame_role')
             require(kind == 'single_frame' or role == 'keyframe', f'{pid}: multi-panel board cannot be first/last frame')
+            if dynamic:
+                require(sid not in represented and kind == 'single_frame' and role == 'first_frame'
+                        and time == span['source_start_ms'], f'{pid}: expected one first frame at span start')
+                state = _boundary_state(shot_map[span['shot_id']], time)
+                require(text(state) and panel.get('composition') == state,
+                        f'{pid}: first frame must use the actual start state')
             represented.add(sid)
             board_positions.append((shot_map[span['shot_id']]['order'], time))
             expected_board_refs.update(_references(shot_map[span['shot_id']]))
@@ -302,4 +447,9 @@ def validate_production_plan(plan, storyboard, platform, *, max_panels=4):
         board_sequence.extend((video_order[video_id], *position) for position in board_positions)
     require(board_sequence == sorted(board_sequence), 'board list reorders source frames')
     require(represented == set(spans), 'boards must cover every source span')
+    if dynamic:
+        for span in spans.values():
+            if span['source_start_ms'] > 0:
+                require(text(_boundary_state(shot_map[span['shot_id']], span['source_start_ms'])),
+                        f"{span['span_id']}: continuation needs a distinct split state")
     return plan

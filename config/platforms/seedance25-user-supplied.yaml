@@ -7,6 +7,7 @@ modes:
   reference:
     min_duration_ms: 4000
     max_duration_ms: 30000
+    max_continuous_take_duration_ms: 45000
     max_images: 30
     supports_multi_shot: true
     supports_audio: true

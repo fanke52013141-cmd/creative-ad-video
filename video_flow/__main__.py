@@ -76,6 +76,7 @@ def main():
             production = materialize_workflow(workflow, True)
             engine.graph_check(legacy)
             engine.graph_check(production)
+            engine.graph_check(materialize_workflow(workflow, True, dynamic=True))
             names = {x['skill'] for x in production['stages']} - {'$writer'} | {'script-ad', 'script-shortfilm'}
             for row in legacy['stages'] + production['stages']:
                 names.update(row.get('fanout', {}).get('skill_by_kind', {}).values())

@@ -93,10 +93,13 @@ def export_production_package(run, artifacts, output, config):
     require(output.parent.is_dir(), 'delivery destination parent must exist')
     require(not output.resolve().is_relative_to(run / 'artifacts'), 'delivery cannot overwrite artifact storage')
     encoding = config.get('delivery', {}).get('text_encoding', 'utf-8-sig')
+    dynamic = config.get('prompt_style') == 'dynamic'
     require(encoding in ('utf-8', 'utf-8-sig'), 'unsupported delivery text encoding')
     story = _items(artifacts, 'story')
     shots = _items(artifacts, 'storyboard')
     assets = _items(artifacts, 'assets')
+    shots_by_id = {row['id']: row for row in shots}
+    assets_by_id = {row['id']: row for row in assets}
     media = _items(artifacts, 'asset_media')
     board_media = _items(artifacts, 'board_media')
     prompts = _items(artifacts, 'video_prompts')
@@ -120,10 +123,18 @@ def export_production_package(run, artifacts, output, config):
                 'external_result_status': 'unverified', 'board_max_panels': config.get('board_max_panels', 4),
                 'files': [], 'assets': [], 'asset_categories': {}, 'voice_references': [],
                 'voice_reference_status': 'not_provided',
-                'prompt_reference_policy': {'scene_declaration_in_video_prompt': False},
+                'prompt_style': 'dynamic' if dynamic else 'legacy',
+                'prompt_reference_policy': ({
+                    'scene_declaration_in_video_prompt': False,
+                    'storyboard_declarations_at_prompt_start': True,
+                    'segment_mapping_file': False,
+                } if dynamic else {
+                    'scene_declaration_in_video_prompt': False,
+                }),
                 'segments': [], 'boards': [],
                 'shots': [{'shot_id': row['id'], 'duration_ms': row['duration_ms'],
-                           'order': row['order'], 'scene_id': row['scene_id']} for row in shots],
+                           'order': row['order'], 'scene_id': row['scene_id'],
+                           'asset_bindings': row.get('asset_bindings', [])} for row in shots],
                 'source_content_hashes': {name: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
                     for name, value in artifacts.items() if isinstance(value, dict)}}
     manifest['synthetic'] = config.get('media_mode') == 'mock'
@@ -286,13 +297,16 @@ def export_production_package(run, artifacts, output, config):
         for kind in ASSET_DIRECTORIES:
             count = sum(asset['kind'] == kind for asset in assets)
             manifest['asset_categories'][kind] = {'count': count, 'status': 'applicable' if count else 'not_applicable'}
+        board_slots = {}
         for board in boards:
             board_id, video_id = board['board_id'], board['video_id']
             _name(board_id, 'board_id')
             _name(video_id, 'video_id')
             row = board_index[board_id]
             stem = _name(row.get('canonical_name'), board_id)
-            relative = f"分镜板/{video_id}/{stem}{Path(row['file']).suffix.lower()}"
+            board_slots[video_id] = board_slots.get(video_id, 0) + 1
+            upload_stem = (f"{board_slots[video_id]:02d}_{stem}" if dynamic else stem)
+            relative = f"分镜板/{video_id}/{upload_stem}{Path(row['file']).suffix.lower()}"
             add_image(row, relative)
             require(board_id not in reference_paths, f'board/reference id collision: {board_id}')
             reference_paths[board_id] = relative
@@ -313,27 +327,62 @@ def export_production_package(run, artifacts, output, config):
                 key = reference['reference_key']
                 relative = by_source.get((reference['file'], reference['sha256']))
                 require(relative is not None and reference_paths.get(key) == relative, f'unresolved reference: {video_id}/{key}')
-                require(PurePosixPath(relative).stem == reference['canonical_name'], f'reference name mismatch: {video_id}/{key}')
+                expected_stem = (f"{reference['planned_slot']:02d}_{reference['canonical_name']}"
+                                 if dynamic and key in board_index else reference['canonical_name'])
+                require(PurePosixPath(relative).stem == expected_stem, f'reference name mismatch: {video_id}/{key}')
                 source_row = source_rows[(reference['file'], reference['sha256'])]
                 require(reference.get('media_revision', source_row['revision']) == source_row['revision'],
                         f'reference revision mismatch: {video_id}/{key}')
                 refs.append({k: reference[k] for k in ('reference_key', 'canonical_name', 'sha256', 'planned_slot', 'role')})
+                for field in ('display_name', 'asset_id', 'asset_kind'):
+                    if field in reference:
+                        refs[-1][field] = reference[field]
                 refs[-1]['source_path'] = relative
                 if key in board_index:
                     local_path = relative
                 else:
                     suffix = Path(relative).suffix.lower()
-                    local_path = f"分镜板/{video_id}/{reference['canonical_name']}{suffix}"
+                    upload_stem = (f"{reference['planned_slot']:02d}_{reference['canonical_name']}"
+                                   if dynamic else reference['canonical_name'])
+                    local_path = f"分镜板/{video_id}/{upload_stem}{suffix}"
                     add_image(source_row, local_path, role='segment_reference_image', track_primary=False)
                 refs[-1]['path'] = local_path
+            declarations = prompt.get('storyboard_declarations', [])
+            if dynamic:
+                require(isinstance(declarations, list) and declarations,
+                        f'missing storyboard declarations: {video_id}')
+                declared_shots = [row.get('shot_id') for row in declarations]
+                expected_shots = [span['shot_id'] for span in segment['source_spans']]
+                require(declared_shots == expected_shots,
+                        f'storyboard declaration coverage/order mismatch: {video_id}')
+                require([row.get('planned_slot') for row in declarations] == list(range(1, len(declarations) + 1)),
+                        f'storyboard declarations must lead upload order: {video_id}')
+                for declaration in declarations:
+                    key = declaration.get('reference_key')
+                    ref = next((row for row in refs if row['reference_key'] == key), None)
+                    require(ref is not None and key in board_index,
+                            f'invalid storyboard declaration reference: {video_id}/{key}')
+                    require(declaration.get('planned_slot') == ref['planned_slot']
+                            and declaration.get('canonical_name') == ref['canonical_name'],
+                            f'storyboard declaration metadata mismatch: {video_id}/{key}')
             active_cues = [
                 cue for cue in dialogue_cues if video_id in cue['video_ids']
             ]
-            character_ids = sorted({
-                reference['reference_key'].split('.', 1)[0]
-                for reference in refs
-                if reference['reference_key'].startswith('CHAR')
-            })
+            dynamic_character_ids = {
+                binding.get('asset_id')
+                for span in segment['source_spans']
+                for binding in shots_by_id[span['shot_id']].get('asset_bindings', [])
+                if assets_by_id.get(binding.get('asset_id'), {}).get('kind') == 'character'
+            }
+            character_ids = sorted(set(
+                dynamic_character_ids if dynamic else {
+                    reference['reference_key'].split('.', 1)[0]
+                    for reference in refs
+                    if reference['reference_key'].startswith('CHAR')
+                }
+            ))
+            require(all(text(value) for value in character_ids),
+                    f'invalid segment character inventory: {video_id}')
             scene_references = [
                 reference for reference in refs
                 if asset_kind_by_key.get(reference['reference_key']) == 'space'
@@ -347,10 +396,12 @@ def export_production_package(run, artifacts, output, config):
             )
             active_voice_ids = list(dict.fromkeys(active_voice_ids))
             segment_voice_refs = []
-            for voice_id in active_voice_ids:
+            for voice_slot, voice_id in enumerate(active_voice_ids, 1):
                 voice = voice_index[voice_id]
                 relative = voice_paths[voice_id]
-                local_path = f'分镜板/{video_id}/{PurePosixPath(relative).name}'
+                name = PurePosixPath(relative).name
+                local_name = f'{voice_slot:02d}_{name}' if dynamic else name
+                local_path = f'分镜板/{video_id}/{local_name}'
                 add_audio(voice, local_path, role='segment_voice_reference')
                 segment_voice_refs.append({
                     'voice_id': voice_id, 'speaker_id': voice['speaker_id'],
@@ -370,11 +421,26 @@ def export_production_package(run, artifacts, output, config):
                 prompt_text, scene_references, image_tag
             )
             if handoff.get('voices') or handoff.get('cues'):
-                prompt_text = render_voice_section(
-                    video_id, prompt_text, voices, dialogue_cues,
-                    character_ids=character_ids,
-                )
+                if dynamic:
+                    from .voice_handoff import render_dynamic_voices
+                    prompt_text = render_dynamic_voices(prompt_text, segment_voice_refs, active_cues)
+                else:
+                    prompt_text = render_voice_section(
+                        video_id, prompt_text, voices, dialogue_cues,
+                        character_ids=character_ids,
+                    )
             add_text(prompt_path, prompt_text, 'video_prompt')
+            if dynamic:
+                manifest['segments'].append({**segment, 'prompt_path': prompt_path,
+                                             'references': refs,
+                                             'storyboard_declarations': declarations,
+                                             'voice_references': segment_voice_refs,
+                                             'dialogue_cues': active_cues,
+                                             'character_ids': character_ids,
+                                             'scene_reference_keys': [
+                                                 reference['reference_key'] for reference in scene_references
+                                             ]})
+                continue
             mapping = [f'生成片段：{video_id}', f"模式：{segment['mode']}",
                        f"目标时长：{_seconds(segment['generation_duration_ms'])}秒",
                        '绑定状态：计划上传顺序；实际上传后核对平台显示标签。', '']
@@ -419,12 +485,13 @@ def export_production_package(run, artifacts, output, config):
         listing = [f"制作包：{manifest['package_id']}",
                    ('状态：合成测试制作包；不能作为实际视觉效果验收。' if manifest['synthetic'] else
                     '状态：前期制作包就绪；外部视频效果尚未验证。'),
-                   '平台素材绑定：待执行，请按每段参考图映射上传并核对。',
+                   '平台素材绑定：待执行，请按视频提示词开头的声明顺序上传并核对。',
                    f'剧本场数：{len(story)}；镜头数：{len(shots)}；生成片段数：{len(segments)}；'
                    f'分镜板数：{len(boards)}；角色声音参考数：{len(voices)}。',
-                   '分镜板目录规则：每个V目录扁平自包含板图、视频提示词、参考映射、'
+                   '分镜板目录规则：每个V目录扁平自包含板图、视频提示词、'
                    '本段实际引用图片及全部同屏角色声音参考；段目录内不设分类子目录。',
-                   '提示词场景政策：场景图保留在V目录和映射中，但不写场景参考声明或场景图片位。']
+                   ('提示词场景政策：场景图保留在V目录；动态模式的素材绑定只在内部清单中保存。'
+                    if dynamic else '提示词场景政策：场景图保留在V目录和映射中，但不写场景参考声明或场景图片位。')]
         for kind, directory in ASSET_DIRECTORIES.items():
             category = manifest['asset_categories'][kind]
             listing.append(f"{directory}：{category['count']}项" + ('；不适用。' if not category['count'] else '。'))

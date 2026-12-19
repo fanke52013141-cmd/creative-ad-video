@@ -106,7 +106,8 @@ def initialize(run, brief, approval='key_decisions', root=ROOT, media=False, pro
         from .profiles import load_production_bundle
         require(media, 'production config requires --media')
         production = load_production_bundle(production_config)
-    workflow = materialize_workflow(workflow, production is not None)
+    dynamic = production is not None and production['production'].get('prompt_style') == 'dynamic'
+    workflow = materialize_workflow(workflow, production is not None, dynamic=dynamic)
     if production:
         workflow['repair_limit'] = production['production']['repair_limit']
     elif media:

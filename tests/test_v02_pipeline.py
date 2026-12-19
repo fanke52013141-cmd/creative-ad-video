@@ -68,7 +68,7 @@ class V02PipelineTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.prepare(Path(self.temp.name))
 
-    def prepare(self, base):
+    def prepare(self, base, *, dynamic=False):
         self.base = Path(base)
         self.root = self.base/'source'
         (self.root/'config').mkdir(parents=True)
@@ -97,6 +97,10 @@ class V02PipelineTests(unittest.TestCase):
                                        'supports_multi_shot':True,'supports_audio':False}}}
         provider={'schema_version':'0.2.0','profile_id':'F01','status':'test_only','test_only':True,
                   'supports_reference_images':True,'formats':['png'],'credential_env':None}
+        if dynamic:
+            production.update(prompt_style='dynamic', board_max_panels=1, target_segment_duration_ms=30000)
+            platform['modes']['reference'].update(max_duration_ms=30000,
+                max_continuous_take_duration_ms=45000, supports_audio=True, max_images=30)
         for name,value in [('production',production),('platform',platform),('provider',provider)]:
             (self.config/(name+'.yaml')).write_text(yaml.safe_dump(value,allow_unicode=True),encoding='utf-8')
         self.run=self.base/'run'

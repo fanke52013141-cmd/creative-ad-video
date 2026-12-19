@@ -9,6 +9,7 @@
     "media_mode": {"enum": ["import", "generate", "mock"]},
     "selected_mode": {"type": "string", "minLength": 1},
     "target_segment_duration_ms": {"type": "integer", "minimum": 1},
+    "prompt_style": {"enum": ["legacy", "dynamic"]},
     "platform_profile": {"type": "string", "minLength": 1},
     "provider_profile": {"type": "string", "minLength": 1},
     "board_max_panels": {"type": "integer", "minimum": 1, "maximum": 4},

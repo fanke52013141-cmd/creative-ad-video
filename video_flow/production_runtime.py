@@ -6,7 +6,7 @@ from .contracts import require, artifact_check, media_item_check
 from .storage import read, inside, digest
 
 
-def materialize_workflow(workflow, production=False):
+def materialize_workflow(workflow, production=False, *, dynamic=False):
     result = deepcopy(workflow)
     rows = []
     for row in result['stages']:
@@ -15,6 +15,9 @@ def materialize_workflow(workflow, production=False):
         override = row.pop('production', {})
         if production:
             row.update(override)
+        extra = row.pop('dynamic_criteria', [])
+        if production and dynamic and extra:
+            row['criteria'] = [*row['criteria'], *extra]
         rows.append(row)
     result['stages'] = rows
     if production:
@@ -34,13 +37,26 @@ def bundle(run, state):
 
 def mode_profile(config):
     mode = config['production']['selected_mode']
-    return dict(config['platform']['modes'][mode], mode=mode)
+    profile = dict(config['platform']['modes'][mode], mode=mode)
+    profile['prompt_style'] = config['production'].get('prompt_style', 'legacy')
+    return profile
 
 
 def enrich_packet(packet, run, state):
     config = bundle(run, state)
     packet['schema_version'] = '0.2.0'
     packet['production'] = config
+    if config['production'].get('prompt_style') == 'dynamic':
+        packet['production_hint'] = {
+            'story': '比较真实处境与叙事切口，再交分场故事。导入原稿时保留原文事实及对白。',
+            'style': '先确定观众视角、信息揭示时点和表演基调，再确定美术和空间规则。',
+            'storyboard': '写明各绑定 visible_in_first_frame。连贯问答共用 continuity_group，连续长镜用 continuous_take。',
+            'assets': '核对全程身份状态及后入画的关键资产。只选择已批准的补充视图。',
+            'edit_sound': '逐镜规划同步台词、音效和声音桥，另标片段间的后期衔接。',
+            'production_plan': '使用 video_flow.production_runtime.plan_from_inputs(inputs, production) 生成提案并核对切点。',
+            'board_media': '按切片起始时刻提交单张独立首帧，不拼板，不预演动作结果。',
+            'video_prompts': '声明自动生成。action 只写变化与同步声画，camera 写运镜，sound 供复核。片内镜间用 transition 写切点和方式。',
+        }.get(packet.get('stage'), '按锁定任务及 review_criteria 检查实际产物。')
     return packet
 
 
@@ -92,16 +108,47 @@ def queue(row, artifacts, config):
                              **requirement, 'size': row['fanout']['size_by_kind'][asset['kind']]})
         return rows
     if mode == 'per_board':
+        dynamic = config['production'].get('prompt_style') == 'dynamic'
+        vertical = artifacts.get('brief', {}).get('distribution') == 'vertical'
+        size = row['fanout']['default_size']
+        if dynamic and vertical:
+            size = 'x'.join(reversed(size.split('x')))
         return [dict(
             board,
             item=board['board_id'],
             kind='board',
-            size=board_canvas_size(row['fanout']['default_size'], len(board['panels'])),
+            size=size if dynamic else board_canvas_size(size, len(board['panels'])),
         ) for board in source['boards']]
     if mode == 'per_segment':
         return [{'item': 'PROMPT-' + segment['video_id'], 'kind': 'video_prompt', 'segment': segment,
                  'video_id': segment['video_id'], 'size': ''} for segment in source['segments']]
     raise ValueError('unknown production fanout mode: ' + mode)
+
+
+def dynamic_references(spans, boards, artifacts, run):
+    """Put frames first in timeline order. Only add visual assets missing on entry."""
+    by_span = {b['panels'][0]['span_id']: b for b in boards}
+    bound = bound_storyboard(artifacts['storyboard'], artifacts['assets'])
+    shots = {s['id']: s for s in bound['items']}
+    assets = {a['id']: a for a in artifacts['assets']['items']}
+    keys = [by_span[s['span_id']]['board_id'] for s in spans]
+    supplements = dict.fromkeys(k for span in spans
+                                for k in shots[span['shot_id']]['supplemental_reference_keys'])
+    refs = resolve_references(keys + list(supplements), artifacts, run)
+    media = {r['reference_key']: r for r in artifacts['asset_media']['items']}
+    for span, ref in zip(spans, refs):
+        shot = shots[span['shot_id']]
+        ref.update(shot_id=span['shot_id'], span_id=span['span_id'],
+                   shot_size=shot['shot_size'], camera_position=shot['camera_position'],
+                   role='分镜首帧')
+    for ref in refs[len(spans):]:
+        row = media[ref['reference_key']]
+        asset = assets[row['asset_id']]
+        label = asset['display_name']
+        if len(asset['states']) > 1:
+            label += '·' + row['state_id']
+        ref.update(asset_id=asset['id'], display_name=label)
+    return refs
 
 
 def slice_packet(row, spec, artifacts, run, config):
@@ -122,16 +169,23 @@ def slice_packet(row, spec, artifacts, run, config):
             spans = [s for s in segment['source_spans'] if s['span_id'] in span_ids]
             keys = list(spec['reference_keys'])
         keys = list(dict.fromkeys(keys))
-        refs = resolve_references(keys, artifacts, run)
+        dynamic = config['production'].get('prompt_style') == 'dynamic'
+        if dynamic and 'segment' in spec:
+            refs = dynamic_references(spans, boards, artifacts, run)
+        else:
+            refs = resolve_references(keys, artifacts, run)
         require(len(refs) <= mode_profile(config)['max_images'], 'reference images exceed selected platform capacity')
         shots = {s['shot_id'] for s in spans}
         result['storyboard'] = dict(artifacts['storyboard'], items=[s for s in artifacts['storyboard']['items'] if s['id'] in shots])
-        used_assets = {r['reference_key'] for r in refs}
+        # The writer still needs identities from the storyboard, even when
+        # the first frame already shows them and no extra upload is needed.
+        used_assets = set(keys)
         result['assets'] = dict(artifacts['assets'], items=[a for a in artifacts['assets']['items']
                               if any(m['reference_key'] in used_assets for m in a['media_requirements'])])
+        upload_keys = {ref['reference_key'] for ref in refs}
         for name in ('asset_media', 'board_media'):
             if name in result:
-                result[name] = dict(artifacts[name], items=[r for r in artifacts[name]['items'] if r.get('reference_key', r['item']) in used_assets])
+                result[name] = dict(artifacts[name], items=[r for r in artifacts[name]['items'] if r.get('reference_key', r['item']) in upload_keys])
         if 'edit_sound' in result:
             result['edit_sound'] = dict(artifacts['edit_sound'], items=[r for r in artifacts['edit_sound']['items'] if r['shot_id'] in shots])
         result['production_plan'] = {'schema_version': '0.2.0', 'type': 'production_plan', 'segments': [segment], 'boards': boards}
@@ -140,12 +194,30 @@ def slice_packet(row, spec, artifacts, run, config):
     return result, refs
 
 
+def plan_from_inputs(inputs, config):
+    """Create a production proposal from the same locked inputs used by acceptance."""
+    from .production_plan import build_production_plan
+    production = config['production']
+    bound = bound_storyboard(inputs['storyboard'], inputs['assets'])
+    result = build_production_plan(bound, mode_profile(config),
+                                   target_duration_ms=production.get('target_segment_duration_ms'),
+                                   max_panels=production['board_max_panels'],
+                                   prompt_style=production.get('prompt_style', 'legacy'))
+    result['items'] = [dict(segment, id=segment['video_id']) for segment in result['segments']]
+    return result
+
+
 def check_artifact(candidate, kind, inputs, config):
     from .registry import registry_check, storyboard_check, story_check
     if kind == 'story':
         story_check(candidate, inputs)
     elif kind == 'storyboard':
         storyboard_check(candidate, inputs)
+        if config['production'].get('prompt_style') == 'dynamic':
+            for shot in candidate['items']:
+                for bind in shot['asset_bindings']:
+                    require(type(bind.get('visible_in_first_frame')) is bool,
+                            f"{shot['id']}/{bind['asset_id']}: visible_in_first_frame required")
     elif kind == 'assets':
         registry_check(candidate, shot_ids=[s['id'] for s in inputs['storyboard']['items']])
         # Every binding must resolve to an explicit identity and state.
@@ -159,7 +231,9 @@ def check_artifact(candidate, kind, inputs, config):
     elif kind == 'production_plan':
         from .production_plan import validate_production_plan
         storyboard = bound_storyboard(inputs['storyboard'], inputs['assets'])
-        validate_production_plan(candidate, storyboard, mode_profile(config), max_panels=config['production']['board_max_panels'])
+        validate_production_plan(candidate, storyboard, mode_profile(config),
+                                 max_panels=config['production']['board_max_panels'],
+                                 prompt_style=config['production'].get('prompt_style', 'legacy'))
         require(candidate.get('items') == [dict(s, id=s['video_id']) for s in candidate['segments']], 'production_plan review items must mirror segments')
         known = {m['reference_key'] for a in inputs['assets']['items'] for m in a['media_requirements'] if m['required']}
         for segment in candidate['segments']:
@@ -173,12 +247,20 @@ def bound_storyboard(storyboard, assets):
     result = deepcopy(storyboard)
     known = {a['id']: a for a in assets['items']}
     for shot in result['items']:
-        refs = []
+        refs, supplements = [], []
         for binding in shot['asset_bindings']:
             require(binding['asset_id'] in known, f"unknown asset in {shot['id']}")
             asset = known[binding['asset_id']]
-            refs.extend(r['reference_key'] for r in asset['media_requirements']
-                        if r['state_id'] == binding['state_id'] and r['required'])
+            matching = [r for r in asset['media_requirements']
+                        if r['state_id'] == binding['state_id'] and r['required']]
+            refs.extend(r['reference_key'] for r in matching)
+            if asset['kind'] in ('character', 'prop') and binding.get('visible_in_first_frame') is False:
+                # Select one approved view per missing state, never every turnaround.
+                view = binding.get('supplemental_view')
+                choices = [r for r in matching if not view or r['view'] == view]
+                require(choices, f"no approved view for {binding['asset_id']} in {shot['id']}")
+                supplements.append(choices[0]['reference_key'])
+        shot['supplemental_reference_keys'] = list(dict.fromkeys(supplements))
         shot['reference_keys'] = list(dict.fromkeys(refs))
     return result
 

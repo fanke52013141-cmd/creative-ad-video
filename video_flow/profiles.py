@@ -90,6 +90,14 @@ def load_production_bundle(path):
     mode = platform['modes'][production['selected_mode']]
     require(target is None or mode['min_duration_ms'] <= target <= mode['max_duration_ms'],
             'production_config.target_segment_duration_ms: outside selected mode duration limits')
+    if production.get('prompt_style') == 'dynamic':
+        require(production['board_max_panels'] == 1, 'dynamic requires one frame per shot')
+        require(mode['supports_audio'], 'dynamic prompts require native audio')
+        require(mode.get('image_tag_template', '@图片{slot}') == '@图片{slot}',
+                'dynamic image tags require @图片{slot}')
+        require(mode['max_images'] > 0 and
+                mode.get('max_continuous_take_duration_ms', 0) >= mode['max_duration_ms'],
+                'dynamic profile needs image slots and a continuous-take limit')
     if production['media_mode'] == 'generate':
         require(not provider['test_only'], 'provider_profile.test_only: test provider cannot generate production images')
     if production['media_mode'] != 'mock':

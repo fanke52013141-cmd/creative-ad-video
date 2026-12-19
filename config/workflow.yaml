@@ -20,6 +20,7 @@ stages:
     inputs: [brief, route, story]
     depends_on: [story]
     reviews: story
+    dynamic_criteria: [originality, dialogue_and_motivation]
     criteria: [constraints, causality, visualization, duration, route_fit]
     human_gate: true
   - id: style
@@ -35,6 +36,7 @@ stages:
     inputs: [brief, story, style]
     depends_on: [style]
     reviews: style
+    dynamic_criteria: [director_intent, information_reveal]
     criteria: [story_fit, coherence, executability]
     human_gate: true
   - id: storyboard
@@ -50,6 +52,7 @@ stages:
     inputs: [brief, story, style, storyboard]
     depends_on: [storyboard]
     reviews: storyboard
+    dynamic_criteria: [entry_pose, transition_cues, shot_economy]
     criteria: [narrative, space, continuity, rhythm, style, sound, feasibility]
     human_gate: true
   - id: assets
@@ -65,6 +68,7 @@ stages:
     inputs: [style, storyboard, assets]
     depends_on: [assets]
     reviews: assets
+    dynamic_criteria: [first_frame_visibility, interaction]
     criteria: [coverage, identity, state]
   - id: edit_sound
     skill: edit-sound-plan
@@ -79,6 +83,7 @@ stages:
     inputs: [brief, storyboard, edit_sound]
     depends_on: [edit_sound]
     reviews: edit_sound
+    dynamic_criteria: [voice_identity, sync_and_bridges]
     criteria: [coverage, motivation, sound_space]
   - id: asset_media
     media: true
@@ -114,6 +119,7 @@ stages:
     inputs: [style, assets, asset_media]
     depends_on: [asset_media]
     reviews: asset_media
+    dynamic_criteria: [identity_and_state]
     criteria: [coverage, prompt_fidelity, constraint_compliance]
     human_gate: true
   - id: production_plan
@@ -133,6 +139,7 @@ stages:
     inputs: [brief, storyboard, assets, edit_sound, production_plan]
     depends_on: [production_plan]
     reviews: production_plan
+    dynamic_criteria: [grouping, first_frame_per_span]
     criteria: [coverage, timing, board_layout, reference_roles]
   - id: board_media
     media: true
@@ -163,6 +170,7 @@ stages:
     inputs: [brief, storyboard, board_media]
     depends_on: [board_media]
     reviews: board_media
+    dynamic_criteria: [entry_pose, cross_shot_continuity]
     criteria: [coverage, prompt_fidelity, constraint_compliance]
     human_gate: true
     production:
@@ -195,6 +203,7 @@ stages:
     inputs: [brief, storyboard, video_prompts]
     depends_on: [video_prompts]
     reviews: video_prompts
+    dynamic_criteria: [dynamic_only, inline_dialogue, cuts_and_cues, reference_order]
     criteria: [coverage, shot_fidelity, camera_sound_binding]
     human_gate: true
     production:

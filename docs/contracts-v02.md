@@ -16,17 +16,26 @@ assets.items 每项含id、kind、description、display_name、continuity_rules�
 
 storyboard.items 每镜有id、order、scene_id、beat、action、start_state、end_state、duration_ms、shot_size、camera_position、primary_camera_motion、axis、cut_motivation、lighting、sound、asset_bindings。binding含asset_id、state_id、purpose、start_state、end_state。
 
-production_plan读取完整分镜、资产和声音，输出segments、boards及供review覆盖的items。items是segments逐项加id=video_id的精确镜像。可用production_plan.build_production_plan制作初稿；先根据asset_bindings将当前镜所需资产视图转为reference_keys，禁止省略人物/物品引用。
+### 动态模式（新项目默认）
 
-segment含video_id、order、mode、scene_id、source_spans、generation_duration_ms、timeline、padding、continuity_in/out、reference_keys。每个源镜区间精确覆盖，主时间轴无空档。board含board_id、video_id、kind、layout、reading_order、panels、reference_keys；每panel是明确span内的一个关键时刻，每板最多四格。
+在生产配置中设置 `prompt_style: dynamic` 和 `board_max_panels: 1`，选定支持原生声音的配置。所有资产绑定都明确 `visible_in_first_frame`。该属性表示该镜首帧是否能看见绑定物。后入画的人物和关键道具设为 false，可用 `supplemental_view` 指定已批准的视图。未指定时选当前状态首个必需视图。场景参与首帧设计，不进入视频图片占位。对首帧可见性进行人工目检，程序不自动猜测图片内容。
 
-## 视频提示词
+每条源镜可指定 `generation_mode`。默认 adaptive 将同场相邻镜头按时长和上传图片容量合并。在相同请求数下优先保护 `continuity_group` 相同的相邻动作或对话，再减少补时。independent 或 force_independent=true 保持独立。continuous_take 要求一条连续源镜，不能通过切镜重置摄影机。示例配置多镜 30 秒，连续单镜 45 秒。超出普通容量的可拆镜必须提供 `split_points_ms` 和以时间字符串为键的 `split_states`，续段由新起态制作首帧。长镜超过单次上限时交导演调整。
 
-每个任务对应一个V片段，任务包fanout.spec.segment给出计划，fanout.references提供本段准确素材绑定。候选含type=video_prompt、item、video_id、mode、duration_ms、references（原样复制任务绑定）、global_setting、timeline、audio、constraints。
+完整计划由 `video_flow.production_runtime.plan_from_inputs(packet["inputs"], packet["production"])` 生成。每个 source span 对应一张 single_frame，角色 first_frame，时间严格等于 span 起点。分段后仅给视频工作者当前切片，禁止重新编号源镜。实际上传槽位由每段的分镜顺序和去重后的补充视图确定。图片与声音分别按 01_、02_ 编号。brief.distribution 为 vertical 时独立首帧按 720×1280 输出，其他情况沿用默认横幅 1280×720。
 
-timeline逐项复制计划的local_start_ms/local_end_ms/span_id或padding_id，并增加action、camera、sound。正文引用使用 `{{ref:reference_key}}`，不手写@图片序号。程序渲染正式名称与计划上传标签。candidate不必包含prompt；若包含必须逐字等于渲染结果。
+## 动态视频提示词
 
-素材只锁定明确维度；一个主空间运动允许必要对焦变化。情绪在全局可简述，动作段提供可见证据。用户台词、字幕和音乐选择优先。多格板只作构图/镜序参考，不能当成单格首帧。
+每个任务对应一个 V。复制任务给出的 task_id、schema_version、item、video_id、mode、references，type 为 video_prompt，duration_ms 取 generation_duration_ms。每条 timeline 原样保留 local_start_ms、local_end_ms 和 span_id 或 padding_id。非补时行写以下字段。
+
+- action 用一句或数句连贯描述动作发展，人物当下语气、原台词、同步音效和对方反应直接跟随动作。首帧已经展示的环境、服装和姿势不复述。
+- camera 只写主运镜，景别与机位来自已批准分镜。sound 记录复核用声画信息，不另拼一段声音说明。
+- transition 写在同段相邻两镜的前一镜，包含发生条件和切换方式，例如“笔尖触纸时硬切”。末镜留空。跨 V 后期剪辑点保留在 edit_sound。一镜到底不写切镜。
+- 补时行由渲染器固定为保持结束姿态。禁止正文手写上传编号、素材 token、单独说话人标签。全局设置、音轨摘要和限制只供内部复核，必须听见的台词和音效要直接写入 action。
+
+程序在第一行按片段内序号声明分镜图，第二行按需声明补充素材，有声音才追加音色声明。导出时在 run 的 `artifacts/voice_handoff/1.json` 读取 voices 和 cues。voices 每项含 voice_id、speaker_id、character_id、canonical_name、file、sha256、format、duration_ms；cues 每项含 cue_id、speaker_id、text、video_ids 和可选 voice_id。沿用 MP3 文件验证，声音只声明一次，台词保留在动作中。
+
+`分镜板/V###/` 内只交付本段实际素材和单个视频提示词 TXT。映射信息留在包级 `_校验/manifest.json`。交付后用 verify-package 独立验证文件、时序及绑定，实际平台标签在上传后再核对。
 
 ## 审查与诚实边界
 
@@ -34,7 +43,7 @@ review的criteria以packet为准，coverage精确列items。视觉评审必须�
 
 当前基础专业包中production-plan与prop-visual-design为draft；深度知识包和真实创作行为测试的进度单独记录。合成端到端测试验证执行与交付，不代替真实创意质量。
 
-## 任务包到候选的具体映射
+## 旧版任务包到候选的具体映射（仅限未启用 dynamic）
 
 逐片段工作者遵循下表，不沿用0.1逐镜字段：
 
@@ -59,7 +68,7 @@ timeline的local_start_ms和local_end_ms是本段相对整数毫秒；source_spa
 
 普通交谈的自然语言提示词与0.1逐镜候选继续使用原契约；本表仅适用于明确启用的0.2任务。candidate.json中的prompt可省略；显式提供时必须等于程序渲染。receipt.output_sha256由作者计算实际候选文件字节，不手抄哈希，不把内部对象重新序列化后的哈希冒充文件哈希。
 
-## 交付与独立校验的边界
+## 旧版交付与独立校验的边界（仅限未启用 dynamic）
 
 导出读取已接受并经run审计的产物，生成剧本、详细分镜、分类图片、分镜板、角色声音参考和每V对应TXT。每个 `分镜板/V###/` 是扁平、自包含的生成单元，直接包含板图、视频提示词、参考素材映射、该段实际引用的场景、人物和物品图片，还包含该段所有出场角色对应的声音参考文件，不得在段目录内再建分类子目录。角色即使本段无台词，只要出现在参考图中也必须复制声音。外层分类目录和 `声音参考` 保留全量素材总览。包内只引用相对路径，规范名称等于图片文件名去扩展名。
 

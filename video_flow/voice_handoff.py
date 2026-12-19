@@ -121,3 +121,27 @@ def render_voice_section(video_id, prompt, voices, cues, character_ids=None):
 
     return '\n'.join(lines + ['', current])
 
+
+def render_dynamic_voices(prompt, segment_voice_refs, active_cues):
+    """Bind available voices once, preserving the director's inline dialogue."""
+    header, sep, body = prompt.partition('\n\n')
+    require(sep and header.startswith('分镜1') and '@声音' not in prompt,
+            'expected unvoiced dynamic prompt')
+    by_id = {v['voice_id']: v for v in segment_voice_refs}
+    require(len(by_id) == len(segment_voice_refs), 'duplicate segment voice reference')
+    names = []
+    for i, voice in enumerate(segment_voice_refs, 1):
+        speaker = voice['speaker_id']
+        require(isinstance(speaker, str) and speaker.strip() and not re.search(r'[@＠\n\r]', speaker),
+                'invalid voice speaker')
+        names.append(f'{speaker}@声音{i}')
+    for cue in active_cues:
+        if cue.get('voice_id'):
+            require(by_id.get(cue['voice_id'], {}).get('speaker_id') == cue['speaker_id'],
+                    'dialogue voice mismatch')
+        fragments = [s.strip() for s in re.split(r'(?<=[。！？])|(?<=——)|(?<=…)', cue['text']) if s.strip()]
+        require(cue['text'] in body or (fragments and all(part in body for part in fragments)),
+                f"missing inline dialogue: {cue['cue_id']}")
+    if names:
+        header += '\n' + '，'.join(names)
+    return header + sep + body

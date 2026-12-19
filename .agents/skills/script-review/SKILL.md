@@ -7,6 +7,11 @@ metadata:
 
 # 独立剧本审查
 
+## 动态制作优先规则
+
+按 packet.review_criteria 精确评分。originality 给出最容易预判的情节与作品真正独有的行动证据；dialogue_and_motivation 指出角色为什么此时开口或保持沉默、这句话如何改变对方。无对白时看表演与声画证据。广告还要做移除产品测试，禁止把功能扩大为结果承诺。给出具体场号与修复方向，不替作者签字。
+
+
 先读任务包及项目docs/contracts.md。输入仅来自packet.inputs；输出在packet.output_root下candidate.json和receipt.json，top-level task_id/type/items或review结构必须符合契约。缺输入返回needs_input，不写空候选。
 
 ## 方法与判断
