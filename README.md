@@ -23,21 +23,21 @@
 
 当前为离线核心可用版本，完整优化尚未结束。已实现范围、验证口径与待完成事项见[更新状态说明](docs/v02-release-status.md)。
 
-通过 `--production-config` 启用18阶段制作流程：剧本、详细分镜、人物/场景/物品参考图、分镜板、按平台生成片段组织的视频提示词，以及可独立校验的TXT、图片与角色声音参考交付包。旧run沿用已锁定版本；不带该参数时维持原有流程。
+用 `--mode production` 启用 18 阶段制作流程：剧本、详细分镜、人物/场景/物品参考图、动态模式的逐镜独立首帧、按平台生成片段组织的视频提示词，以及可独立校验的TXT、图片与角色声音参考交付包。旧 run 沿用已锁定版本；`--mode production` 默认读取仓库的仅导入动态配置，还可传 `--production-config` 选择其他配置。启动不带参数仍为文本流程，旧 `--media` 用法不变。
 
 ```powershell
 $env:PYTHONUTF8='1'
-python -m video_flow init ../video-flow-runs/my-production --brief examples/v02/brief.json --media --production-config config/production.example.yaml
+python -m video_flow init ../video-flow-runs/my-production --brief examples/v02/brief.json --mode production
 python -m video_flow preflight ../video-flow-runs/my-production
 python -m video_flow status ../video-flow-runs/my-production
 ```
 
-默认配置使用本地图片导入，Seedance参数来自用户提供手册，状态为user_supplied。当前v0.2自动生图适配未接入，generate模式明确阻断；测试配置仅用于无网络的合成媒体，不可作为正式画面。专业工作仍由宿主协调，详见 [v0.2契约](docs/contracts-v02.md)。
+init/status 输出 entry，分别标明执行模式、锁定协议与应不应该自动生成。默认配置使用本地图片导入，Seedance参数来自用户提供手册，状态为user_supplied。当前v0.2自动生图适配未接入，generate模式明确阻断；测试配置仅用于无网络的合成媒体，不可作为正式画面。专业工作仍由宿主协调，详见 [v0.2契约](docs/contracts-v02.md)。
 
 ```powershell
 # 首次剧本任务派发前可登记已有剧本，作者转换后仍需独立审查
 python -m video_flow import-input RUN --kind story --file PATH_TO_STORY_TXT
-# 素材需求就绪后，按reference_key导入图片；板图用 --stage board_media
+# 素材需求就绪后，按 reference_key 导入图片；独立首帧沿用 --stage board_media 的兼容入口
 python -m video_flow import-media RUN --reference-key CHAR001.work.front --file PATH_TO_PNG
 # 查看局部修订将影响哪些板图和生成片段
 python -m video_flow impact RUN --reference-key CHAR001.work.front
@@ -82,7 +82,7 @@ python -m video_flow dispatch ../video-flow-runs/demo story
 
 然后由Codex主Agent按 [适配说明](adapters/codex.md) spawn新上下文工作者、bind真实ID、等待并submit。CLI本身不能启动聊天中的子Agent；输出task packet仅代表待执行。使用 `$run-video-flow` 可以让接入本仓库的Agent遵循该流程。
 
-`init --media` 在文本阶段后加入参考媒体扇出阶段（asset_media 逐资产、board_media 逐场板、video_prompts 逐镜）。一次dispatch一个item，任务包只含该项切片与全局约束；图像工作者按 [单项媒体协议](.agents/skills/generate-media/SKILL.md) 一任务一图，提示词方法按条目类别分派专业知识包（[角色视觉设计](.agents/skills/character-visual-design/SKILL.md) / [场景视觉设计](.agents/skills/scene-visual-design/SKILL.md) / [分镜板提示词](.agents/skills/storyboard-panel-prompts/SKILL.md)），逐镜视频提示词使用 [视频镜头提示词](.agents/skills/video-shot-prompts/SKILL.md)。全部完成后汇总为带哈希的清单并独立评审；revise与invalidate均可只作用于单个item。
+`init --mode legacy-media`（兼容旧 `init --media`）在文本阶段后加入参考媒体扇出阶段（asset_media 逐资产、board_media 逐场板、video_prompts 逐镜）。一次dispatch一个item，任务包只含该项切片与全局约束；图像工作者按 [单项媒体协议](.agents/skills/generate-media/SKILL.md) 一任务一图，提示词方法按条目类别分派专业知识包（[角色视觉设计](.agents/skills/character-visual-design/SKILL.md) / [场景视觉设计](.agents/skills/scene-visual-design/SKILL.md) / [分镜板提示词](.agents/skills/storyboard-panel-prompts/SKILL.md)），逐镜视频提示词使用 [视频镜头提示词](.agents/skills/video-shot-prompts/SKILL.md)。全部完成后汇总为带哈希的清单并独立评审；revise与invalidate均可只作用于单个item。
 
 默认剧本、风格与分镜通过独立质量检查后仍需用户批准；展示具体作品取得决定，再运行approve。启动时可明确选择 `--approval automatic`，独立质量审查仍保留。局部创作修订用invalidate；初始需求变更创建新run，避免改写锁定事实。
 
@@ -90,7 +90,10 @@ python -m video_flow dispatch ../video-flow-runs/demo story
 python -m video_flow bind RUN TASK_ID ACTUAL_AGENT_ID
 python -m video_flow submit RUN TASK_ID
 python -m video_flow approve RUN story_review --actor USER --reason '用户对该版本的具体批准'
-python -m video_flow retry RUN TASK_ID --reason '工具失败或缺失输入'
+python -m video_flow retry RUN TASK_ID --reason '内容返工'
+# 新协议允许暂停同一包；补齐同一输入后恢复，不重派或跳过批准
+python -m video_flow retry RUN TASK_ID --kind needs_input --reason '等待文件或同一输入'
+python -m video_flow resume RUN TASK_ID --reason '同一输入已补齐'
 python -m video_flow invalidate RUN story --reason '创作修订原因'
 python -m video_flow package RUN
 ```

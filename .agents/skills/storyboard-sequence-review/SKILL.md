@@ -5,6 +5,8 @@ description: Review a complete storyboard sequence before asset production for r
 
 # 分镜序列审查
 
+> **适用范围：** 历史广告 V8。新建 Video Flow 动态逐镜首帧项目由 `run-video-flow` 按锁定生产配置调度，不加载本页的旧 board/秒数契约。
+
 ## 流程定位
 
 在 `storyboard_director` 产出 `outputs/storyboard.json` 之后、`asset_executor` 之前运行。检查分镜能否稳定进入 AI 视频生产：发现会导致穿帮、跳戏、视频生成跑偏的问题，并给出可执行修正建议。
@@ -57,3 +59,7 @@ description: Review a complete storyboard sequence before asset production for r
 - 每条 issue 都给出 shot ID、证据、最小可执行的修复方向。
 - 只有无未解决 P0 时才返回 `status: pass`。
 - 输出必须通过 `schemas/storyboard_sequence_review.schema.json` 校验。
+
+## 增加可见性反例
+
+用相邻镜成对审查：正面看手机只能看背壳时，不应出现屏幕内容；试卷对孩子正读时，对面机位出现倒字是允许的。真的转给别人看需要明确起止动作。沿用既有问题等级及反馈格式，不冒充像素评审或重写剧情。

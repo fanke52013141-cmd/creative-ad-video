@@ -1,4 +1,4 @@
 interface:
   display_name: "角色视觉设计"
-  short_description: "为每个角色状态生成一张 21:9 角色转面参考图的中文提示词，锁定同一角色的剪影、服装与多角度外观。"
-  default_prompt: "请使用 $角色视觉设计，根据我提供的材料为每个角色状态生成一条 21:9 角色转面参考图提示词。"
+  short_description: "按当前角色状态及指定视图锁定脸、体型和服装；单项生产不默认做转面板。"
+  default_prompt: "请使用 $character-visual-design，根据当前任务指定的视图与已锁定参考工作。"

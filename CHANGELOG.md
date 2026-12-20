@@ -437,3 +437,9 @@
 - [process] 将旧 13 阶段流程重构为 7 阶段即梦画布前置流程：`story_generation` → `art_direction` → `storyboard_director` → `asset_executor` → `asset_prompt_generation` → `storyboard_prompt_generator` → `video_prompt_generator`。
 - [outputs] 将本地 run 输出目录改为扁平结构。
 - [script] 重写 `validate_project.py`，按新扁平目录和新 schema 校验。
+
+## 剧本先定转场，分镜与交付沿用同一决定
+
+- 动态制作可登记剧本转场意图与相邻源镜的接点。不新增阶段，不强制花式转场。每镜仍是一张清晰首帧。
+- 片段内按批准的切点生成提示词；跨生成段分别交付本镜出入动作和包根剪辑交接，复杂转场及 J/L 声桥交给后期。
+- 独立复验检查镜序、切点是否只出现一次、跨段交接是否缺失或失真。保留未采用新协议的旧流程。真实生视频效果未验证。

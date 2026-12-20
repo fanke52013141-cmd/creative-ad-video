@@ -8,6 +8,41 @@ from .contracts import FlowError
 from .storage import read, tree_digest
 
 
+def _init_options(args):
+    mode = args['mode']
+    config = args['production_config']
+    media = args['media']
+    if mode == 'production':
+        return True, config or str(engine.ROOT / 'config/production.example.yaml')
+    if mode == 'legacy-media':
+        if config:
+            raise FlowError('legacy-media mode cannot use --production-config; choose --mode production')
+        return True, None
+    if mode == 'text' and (media or config):
+        raise FlowError('text mode cannot use --media or --production-config')
+    return media, config
+
+
+def _entry_summary(run, state=None, *, legacy_media=False):
+    run = Path(run)
+    state = state if state is not None else read(run / 'checkpoint.json')
+    workflow = read(run / 'standard' / 'workflow.json')
+    production_path = run / 'standard' / 'production.json'
+    if 'production.json' in state.get('standard_hashes', {}):
+        bundle = read(production_path)
+        production = bundle['production']
+        return {'mode': 'production', 'prompt_style': production.get('prompt_style', 'legacy'),
+                'media_mode': production['media_mode'],
+                'review_protocol': workflow.get('review_protocol', 'legacy'),
+                'frame_contract': production.get('frame_contract', 'legacy'),
+                'paid_generation_declared': production['budget']['paid_generation_authorized'],
+                'automatically_invokes_generation': False}
+    if state.get('delivery_level') == 'preproduction_text_and_reference_media':
+        legacy_media = True
+    return {'mode': 'legacy-media' if legacy_media else 'text', 'media_mode': None,
+            'paid_generation_declared': False, 'automatically_invokes_generation': False}
+
+
 def main():
     parser = argparse.ArgumentParser(prog='python -m video_flow')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -15,6 +50,8 @@ def main():
     init.add_argument('run')
     init.add_argument('--brief', required=True)
     init.add_argument('--approval', choices=['key_decisions', 'automatic'], default='key_decisions')
+    init.add_argument('--mode', choices=['text', 'production', 'legacy-media'],
+                      help='select text, dynamic production, or explicit compatibility mode')
     init.add_argument('--media', action='store_true', help='include reference-media fanout stages')
     init.add_argument('--production-config', default=None, help='opt in to v0.2 external production workflow')
     for name in ('status', 'audit', 'preflight'):
@@ -55,6 +92,11 @@ def main():
     retry.add_argument('run')
     retry.add_argument('task_id')
     retry.add_argument('--reason', required=True)
+    retry.add_argument('--kind', choices=['rework', 'needs_input', 'tool_blocked'], default='rework')
+    resume = sub.add_parser('resume')
+    resume.add_argument('run')
+    resume.add_argument('task_id')
+    resume.add_argument('--reason', required=True)
     approval = sub.add_parser('approve')
     approval.add_argument('run')
     approval.add_argument('stage')
@@ -86,9 +128,13 @@ def main():
             result = {'status': 'ok', 'stages': len(legacy['stages']), 'production_stages': len(production['stages']), 'skills': {x: tree_digest(engine.ROOT / '.agents/skills' / x) for x in sorted(names)},
                       'subagent_execution': 'requires Codex coordinator tools; not spawned by this CLI', 'enforcement': 'acceptance'}
         elif command == 'init':
-            result = engine.initialize(args['run'], read(Path(args['brief'])), args['approval'], media=args['media'], production_config=args['production_config'])
+            media, config = _init_options(args)
+            result = engine.initialize(args['run'], read(Path(args['brief'])), args['approval'], media=media, production_config=config)
+            result['entry'] = _entry_summary(args['run'], legacy_media=media and config is None)
         else:
             result = getattr(engine, command.replace('-', '_'))(**args)
+            if command == 'status':
+                result['entry'] = _entry_summary(args['run'])
         if result.get('status') in ('blocked', 'violations') or result.get('passed') is False:
             print(json.dumps(result, ensure_ascii=False, indent=2), file=sys.stderr)
             raise SystemExit(1)

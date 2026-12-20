@@ -1,9 +1,11 @@
 ---
 name: advertising-storyboard-strategy
-description: Convert an approved ad script and style bible into shot-level storyboard JSON with timing, generatable actions and explicit advertising text placement. Decide shot-by-shot how to shoot the ad; do not generate images, asset prompts or final video prompts.
+description: Legacy advertising V8 only. Convert an approved ad script and style bible into shot-level storyboard JSON with timing, generatable actions and explicit advertising text placement. Decide shot-by-shot how to shoot the ad; do not generate images, asset prompts or final video prompts.
 ---
 
 # 广告分镜导演
+
+> **适用范围：** 历史广告 V8。新建 Video Flow 动态逐镜首帧项目由 `run-video-flow` 按锁定生产配置调度，不加载本页的旧 board/秒数契约。
 
 ## 流程定位
 
@@ -51,3 +53,7 @@ description: Convert an approved ad script and style bible into shot-level story
 - 品牌名、Slogan、卖点、价格、促销、CTA、法律文字和包装必现文字，必须绑定到具体 shot，并写明精确内容、位置和呈现方式。
 - 禁止把已声明广告文字推迟到后期补字；含文字镜头优先使用稳定构图和低运动幅度。
 - 原子 shot 仍允许大于 0 且不超过 10 秒；后续 `plan-video-segments` 将其组合成 4–30 秒的 `V###`。
+
+## 首瞬与揭示
+
+在现有 action_desc 内先写这一镜开场可见事实，再写动作与揭示。看手机、读试卷、递物时说明视线、持物手、道具哪面朝谁。若需要观众读字而原机位看不见，则另安排过肩、俯拍或有动机的展示；不得追加未定义的顶层字段。

@@ -1,9 +1,11 @@
 ---
 name: fulfill-image-generation
-description: Fulfill asset or storyboard image requests through a selected provider or manual import and register immutable media revisions.
+description: Legacy advertising V8 only. Fulfill asset or storyboard image requests through a selected provider or manual import and register immutable media revisions.
 ---
 
 # Fulfill Image Generation
+
+> **适用范围：** 历史广告 V8。新建 Video Flow 动态逐镜首帧项目由 `run-video-flow` 按锁定生产配置调度，不加载本页的旧 board/秒数契约。
 
 For asset images, consume `asset_prompt_manifest.json`, use the queue scripts, register every result through `register_media_result.py --kind asset`, and produce `asset_media_manifest.json`.
 
@@ -54,3 +56,7 @@ loop:
 - 角色资产的转面参考图内部含面部特写 + 正面 + 侧面 + 背面等多视角。
 
 判定标准：一张图只能承载"同一个 `SB###` 板"或"同一个资产"的内容；跨板、跨资产即为违规合并。
+
+## 接收时核对任务
+
+成功响应不等于完成：导入或生成后核对文件可打开、尺寸属于本任务、没有拿错镜号或把错误版本重新登记；失败不重写原记录，按当前授权修订单项或回退到明确的人工导入。

@@ -1,9 +1,11 @@
 ---
 name: plan-video-segments
-description: Group ordered storyboard shots into deterministic AI-video segments and assign first, key and last frame roles.
+description: Legacy advertising V8 only. Group ordered storyboard shots into deterministic AI-video segments and assign first, key and last frame roles.
 ---
 
 # Plan Video Segments
+
+> **适用范围：** 历史广告 V8。新建 Video Flow 动态逐镜首帧项目由 `run-video-flow` 按锁定生产配置调度，不加载本页的旧 board/秒数契约。
 
 Read `storyboard.json` and `references/expert-methodologies.md`, then create `outputs/video_segment_plan.json` conforming to `schemas/video_segment_plan.schema.json`. Every shot must be covered exactly once, source shots must remain contiguous and within one scene, and every segment must be between 4 and 30 seconds inclusive.
 
@@ -16,3 +18,7 @@ When a candidate segment is shorter than 4 seconds, resolve it in this order:
 Duration extension is a fallback, not the default: prefer merging whenever a same-scene neighbour exists.
 
 Do not generate storyboard prompts, media or video prompts.
+
+## 切点是真的切点
+
+以同一人物动作、信息揭示、接话和镜头位置为划分依据，不能为凑时长而提前给出下镜才可读的内容。合并近邻时保留原镜号和切点；若确需调整已批准时长，登记差异并按本运行的审批规则复核。

@@ -122,11 +122,45 @@ def render_voice_section(video_id, prompt, voices, cues, character_ids=None):
     return '\n'.join(lines + ['', current])
 
 
-def render_dynamic_voices(prompt, segment_voice_refs, active_cues):
+def check_attributed_cues(body, segment, cues):
+    """Match each declared utterance once, in its source span, to an explicit
+    named speaker. Never guess coreference; an ambiguous cue needs editing.
+    """
+    if not cues:
+        return
+    video_id = segment['video_id']
+    # Parse timeline captions, not arbitrary mentions of "分镜2" in the action.
+    pieces = re.split(r'^【[^｜】]+｜(?:分镜\d+|补时)｜?[^】]*】', body, flags=re.M)
+    require(not pieces[0].strip() and len(pieces) == 1 + len(segment['timeline']),
+            f'invalid dialogue timeline: {video_id}')
+    by_span = {row['span_id']: section for row, section in zip(segment['timeline'], pieces[1:])
+               if row.get('span_id')}
+    used = set()
+    for cue in cues:
+        cue_id, speaker, spoken = cue['cue_id'], cue['speaker_id'], cue['text']
+        span_id = cue.get('span_id')
+        require(isinstance(span_id, str) and span_id in by_span, f'unknown dialogue span: {video_id}/{cue_id}')
+        # Keep the spoken label human-readable. Use speaker_id="妈妈" and the
+        # separate voice.character_id="CHAR001"; don't infer names from prose.
+        clause = re.compile(r'(?:^|[。！？；，、：:！!?;”]|\s)' + re.escape(speaker)
+                            + r'(?:(?:轻声|低声|小声|大声|高声|悄声|轻轻|低低地|压低声音|'
+                              r'低头|笑着|接着|边走边|慢慢地|焦急地|温和地|平静地)){0,3}'
+                              r'(?:回答(?:道)?|反问(?:道)?|追问(?:道)?|喊(?:道)?|答(?:道)?|'
+                              r'问(?:道)?|说(?:道)?|念(?:道)?|旁白)?\s*[：:]?\s*“'
+                            + re.escape(spoken) + '”')
+        found = next((m for m in clause.finditer(by_span[span_id])
+                      if (span_id, m.end()) not in used), None)
+        require(found is not None, f'missing exact speaker/span/quote: {video_id}/{cue_id}')
+        used.add((span_id, found.end()))
+
+
+def render_dynamic_voices(prompt, segment_voice_refs, active_cues, *, scoped_segment=None):
     """Bind available voices once, preserving the director's inline dialogue."""
     header, sep, body = prompt.partition('\n\n')
     require(sep and header.startswith('分镜1') and '@声音' not in prompt,
             'expected unvoiced dynamic prompt')
+    if scoped_segment is not None:
+        check_attributed_cues(body, scoped_segment, active_cues)
     by_id = {v['voice_id']: v for v in segment_voice_refs}
     require(len(by_id) == len(segment_voice_refs), 'duplicate segment voice reference')
     names = []

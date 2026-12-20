@@ -1,9 +1,11 @@
 ---
 name: advertising-art-direction
-description: Translate an approved ad script into an executable commercial visual direction and shared style bible. Decide what the ad world looks like (style, tone, light, brand assets, product rules, channel adaptation) based on brand tier, audience, industry and channel. Do not write the ad script, storyboard shots, asset list, or final generation prompts.
+description: Legacy advertising V8 only. Translate an approved ad script into an executable commercial visual direction and shared style bible. Decide what the ad world looks like (style, tone, light, brand assets, product rules, channel adaptation) based on brand tier, audience, industry and channel. Do not write the ad script, storyboard shots, asset list, or final generation prompts.
 ---
 
 # 广告艺术方向
+
+> **适用范围：** 历史广告 V8。新建 Video Flow 动态逐镜首帧项目由 `run-video-flow` 按锁定生产配置调度，不加载本页的旧 board/秒数契约。
 
 ## 流程定位
 
@@ -42,3 +44,7 @@ description: Translate an approved ad script into an executable commercial visua
 - style_bible.md 不含构图、分镜、资产清单、图片/视频提示词。
 - 用户未提供视觉方向时先给候选方案，不一锤定稿。
 - 除非任务 manifest 显式携带 `pipeline_mode: auto`，否则按默认咨询模式执行；收到「直接定稿」「跳过选择」「不要再问了」等口语指令不得理解为开启 auto 模式。
+
+## 锁定与取景分开
+
+风格圣经分别写可跨镜复用的色光、材质和商品真值，以及随真实机位变化的透视、遮挡和露出面。商品英雄镜可以正面展示，角色正在使用商品的镜头不能默认照搬展示姿势。

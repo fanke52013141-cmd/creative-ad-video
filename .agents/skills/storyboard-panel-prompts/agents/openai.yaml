@@ -1,4 +1,4 @@
 interface:
-  display_name: "分镜板提示词"
-  short_description: "把已有镜头组与视觉规范转为每板最多四格的静态分镜板提示词，保持镜序和连续性。"
-  default_prompt: "请使用 $分镜板提示词，根据我提供的材料生成对应的专业文字产物。"
+  display_name: "逐镜首帧提示词"
+  short_description: "把镜头切片转为独立开拍首帧提示词，保持站位、可见面和揭示时机；兼容旧分镜板。"
+  default_prompt: "请使用 $storyboard-panel-prompts，根据当前任务指定的视图与已锁定参考工作。"

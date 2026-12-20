@@ -1,9 +1,11 @@
 """v0.2 production behavior, isolated from the legacy protocol."""
 from __future__ import annotations
+from collections import Counter
 from copy import deepcopy
 from pathlib import Path
 from .contracts import require, artifact_check, media_item_check
 from .storage import read, inside, digest
+from .frame_scope import scoped, frame_rules, binding_view
 
 
 def materialize_workflow(workflow, production=False, *, dynamic=False):
@@ -39,6 +41,8 @@ def mode_profile(config):
     mode = config['production']['selected_mode']
     profile = dict(config['platform']['modes'][mode], mode=mode)
     profile['prompt_style'] = config['production'].get('prompt_style', 'legacy')
+    if scoped(config['production']):
+        profile['frame_contract'] = 'scoped_v1'
     return profile
 
 
@@ -55,7 +59,7 @@ def enrich_packet(packet, run, state):
             'edit_sound': '逐镜规划同步台词、音效和声音桥，另标片段间的后期衔接。',
             'production_plan': '使用 video_flow.production_runtime.plan_from_inputs(inputs, production) 生成提案并核对切点。',
             'board_media': '按切片起始时刻提交单张独立首帧，不拼板，不预演动作结果。',
-            'video_prompts': '声明自动生成。action 只写变化与同步声画，camera 写运镜，sound 供复核。片内镜间用 transition 写切点和方式。',
+            'video_prompts': '声明自动生成。action 只写变化与同步声画，camera 写运镜，sound 供复核。若任务带 transition_edges（含空数组），只写本镜动作，生成器会从批准接点自动落词；否则片内镜间沿用 transition。',
         }.get(packet.get('stage'), '按锁定任务及 review_criteria 检查实际产物。')
     return packet
 
@@ -141,20 +145,107 @@ def dynamic_references(spans, boards, artifacts, run):
         ref.update(shot_id=span['shot_id'], span_id=span['span_id'],
                    shot_size=shot['shot_size'], camera_position=shot['camera_position'],
                    role='分镜首帧')
+    view_counts = Counter((media[ref['reference_key']]['asset_id'], media[ref['reference_key']]['state_id'])
+                          for ref in refs[len(spans):])
     for ref in refs[len(spans):]:
         row = media[ref['reference_key']]
         asset = assets[row['asset_id']]
         label = asset['display_name']
         if len(asset['states']) > 1:
             label += '·' + row['state_id']
+        if view_counts[(row['asset_id'], row['state_id'])] > 1:
+            label += '·' + row['view']
         ref.update(asset_id=asset['id'], display_name=label)
     return refs
+
+
+def opening_packet(spec, artifacts, run, result, *, scoped_frames=False):
+    """Project a dynamic opening-image task, not the surrounding video segment."""
+    plan = artifacts['production_plan']
+    panel, = spec['panels']
+    segment = next(s for s in plan['segments'] if s['video_id'] == spec['video_id'])
+    span = next(s for s in segment['source_spans'] if s['span_id'] == panel['span_id'])
+    shot = next(s for s in artifacts['storyboard']['items'] if s['id'] == span['shot_id'])
+    at_start = span['source_start_ms'] == 0
+    assets = {a['id']: a for a in artifacts['assets']['items']}
+    keys, paired, opening_bindings = [], {}, []
+    for binding in shot['asset_bindings']:
+        asset_id, state_id = binding['asset_id'], binding['state_id']
+        if scoped_frames:
+            visible, view = binding_view(shot, binding, assets[asset_id], span['source_start_ms'])
+        else:
+            visible = not (at_start and binding.get('visible_in_first_frame') is False)
+            view = binding.get('first_frame_view') if at_start else None
+        if not visible:
+            continue
+        matched = [m['reference_key'] for m in assets[asset_id]['media_requirements']
+                   if m['required'] and m['state_id'] == state_id
+                   and m['reference_key'] in spec['reference_keys'] and (not view or m['view'] == view)]
+        require(matched, f"{shot['id']}/{asset_id}: no accepted opening reference")
+        keys.extend(matched)
+        paired.setdefault(asset_id, set()).add(state_id)
+        opening = {k: binding[k] for k in ('asset_id', 'state_id')}
+        if at_start:
+            opening['start_state'] = binding['start_state']
+        if view:
+            opening['first_frame_view'] = view
+        opening_bindings.append(opening)
+    keys = list(dict.fromkeys(keys))
+    refs = resolve_references(keys, artifacts, run)
+    result['storyboard'] = {'schema_version': '0.2.0', 'type': 'storyboard', 'items': [{
+        **{k: shot[k] for k in ('id', 'order', 'scene_id', 'shot_size', 'camera_position', 'axis', 'lighting')},
+        'start_state': panel['composition'], 'asset_bindings': opening_bindings,
+    }]}
+    result['assets'] = dict(artifacts['assets'], items=[
+        {**{k: a[k] for k in ('id', 'kind', 'display_name', 'invariant_features') if k in a},
+         'states': [{k: t[k] for k in ('state_id', 'description') if k in t}
+                    for t in a['states'] if t['state_id'] in paired[a['id']]],
+         'media_requirements': [m for m in a['media_requirements'] if m['reference_key'] in keys]}
+        for a in artifacts['assets']['items'] if a['id'] in paired
+    ])
+    result['asset_media'] = dict(artifacts['asset_media'], items=[
+        r for r in artifacts['asset_media']['items'] if r.get('reference_key', r['item']) in keys
+    ])
+    board = dict(spec, reference_keys=keys, panels=[dict(panel, reference_keys=keys)])
+    result['production_plan'] = {'schema_version': '0.2.0', 'type': 'production_plan',
+                                 'segments': [{'video_id': spec['video_id'], 'scene_id': shot['scene_id'],
+                                               'source_spans': [span], 'reference_keys': keys}],
+                                 'boards': [board]}
+    if scoped_frames:
+        # A workflow may acquire new diagnostic inputs later. Never forward
+        # an unprojected source to a still worker simply because it was added.
+        result = {k: result[k] for k in ('brief', 'style', 'storyboard', 'assets', 'asset_media', 'production_plan') if k in result}
+        result['asset_media'] = {'items': [{k: item[k] for k in
+            ('item', 'reference_key', 'asset_id', 'state_id', 'view', 'canonical_name',
+             'file', 'sha256', 'kind', 'revision', 'width', 'height') if k in item}
+            for item in result['asset_media']['items']]}
+        chosen = frame_rules(artifacts['storyboard'], artifacts.get('brief', {}), artifacts.get('style', {}), shot['id'])
+        if 'brief' in result:
+            result['brief'] = {**{k: result['brief'][k] for k in ('schema_version', 'type', 'distribution', 'aspect_ratio', 'style')
+                                  if k in result['brief']}, 'constraints': chosen['brief']}
+        if 'style' in result:
+            result['style'] = {**{k: result['style'][k] for k in ('schema_version', 'type') if k in result['style']},
+                               'items': [{k: item[k] for k in ('id', 'axis', 'rule')} for item in chosen['style']]}
+        return result, refs
+    # Keep shot-facing constraints; the brief’s plot summary can reveal later events.
+    if 'brief' in result:
+        result['brief'] = {k: result['brief'][k] for k in ('schema_version', 'type', 'distribution', 'aspect_ratio', 'visual_style')
+                           if k in result['brief']}
+    if 'style' in result:
+        result['style'] = {**{k: result['style'][k] for k in ('schema_version', 'type') if k in result['style']},
+                           'items': [{k: item[k] for k in ('id', 'axis', 'rule') if k in item}
+                                     for item in result['style']['items']]}
+    return result, refs
 
 
 def slice_packet(row, spec, artifacts, run, config):
     """Only the current board/segment, consumed assets and continuity context."""
     result = {key: deepcopy(value) for key, value in artifacts.items() if key in row['inputs']}
     refs = []
+    if row['fanout']['mode'] == 'per_board' and config['production'].get('prompt_style') == 'dynamic':
+        result, refs = opening_packet(spec, artifacts, run, result, scoped_frames=scoped(config['production']))
+        require(len(refs) <= mode_profile(config)['max_images'], 'reference images exceed selected platform capacity')
+        return result, refs
     if row['fanout']['mode'] in ('per_board', 'per_segment'):
         plan = artifacts['production_plan']
         if 'segment' in spec:
@@ -177,6 +268,9 @@ def slice_packet(row, spec, artifacts, run, config):
         require(len(refs) <= mode_profile(config)['max_images'], 'reference images exceed selected platform capacity')
         shots = {s['shot_id'] for s in spans}
         result['storyboard'] = dict(artifacts['storyboard'], items=[s for s in artifacts['storyboard']['items'] if s['id'] in shots])
+        board_view = result['storyboard']
+        if 'transition_edges' in board_view:
+            board_view['transition_edges'] = segment.get('transition_edges', [])
         # The writer still needs identities from the storyboard, even when
         # the first frame already shows them and no extra upload is needed.
         used_assets = set(keys)
@@ -187,7 +281,14 @@ def slice_packet(row, spec, artifacts, run, config):
             if name in result:
                 result[name] = dict(artifacts[name], items=[r for r in artifacts[name]['items'] if r.get('reference_key', r['item']) in upload_keys])
         if 'edit_sound' in result:
-            result['edit_sound'] = dict(artifacts['edit_sound'], items=[r for r in artifacts['edit_sound']['items'] if r['shot_id'] in shots])
+            local_sound = [r for r in artifacts['edit_sound']['items'] if r['shot_id'] in shots]
+            if dynamic and 'transition_edges' in segment:
+                # The picture edit and its story rationale stay with the editor;
+                # the generator receives its own synchronization notes and handles.
+                local_sound = [{k: r[k] for k in ('id', 'shot_id', 'sound') if k in r} for r in local_sound]
+                result['edit_sound'] = {'items': local_sound}
+            else:
+                result['edit_sound'] = dict(artifacts['edit_sound'], items=local_sound)
         result['production_plan'] = {'schema_version': '0.2.0', 'type': 'production_plan', 'segments': [segment], 'boards': boards}
     else:
         result['assets'] = spec['asset']
@@ -211,13 +312,35 @@ def check_artifact(candidate, kind, inputs, config):
     from .registry import registry_check, storyboard_check, story_check
     if kind == 'story':
         story_check(candidate, inputs)
+        if config['production'].get('prompt_style') == 'dynamic':
+            from .transition_contract import validate_story
+            validate_story(candidate)
+        else:
+            require('transition_intents' not in candidate, 'transition_intents require the dynamic production profile')
     elif kind == 'storyboard':
         storyboard_check(candidate, inputs)
+        if config['production'].get('prompt_style') == 'dynamic':
+            from .transition_contract import validate_storyboard
+            validate_storyboard(candidate, inputs['story'])
+        else:
+            require('transition_edges' not in candidate, 'transition_edges require the dynamic production profile')
+        if scoped(config['production']):
+            frame_rules(candidate, inputs['brief'], inputs['style'])
+            for shot in candidate['items']:
+                valid_times = {str(t) for t in shot.get('split_points_ms', [])}
+                for binding in shot['asset_bindings']:
+                    require(set(binding.get('split_visibility', {})) <= valid_times,
+                            f"{shot['id']}: split_visibility names an undeclared cutpoint")
         if config['production'].get('prompt_style') == 'dynamic':
             for shot in candidate['items']:
                 for bind in shot['asset_bindings']:
                     require(type(bind.get('visible_in_first_frame')) is bool,
                             f"{shot['id']}/{bind['asset_id']}: visible_in_first_frame required")
+                    require(not bind.get('first_frame_view') or bind['visible_in_first_frame'],
+                            f"{shot['id']}/{bind['asset_id']}: first_frame_view requires visibility")
+                    if bind['visible_in_first_frame'] and bind.get('first_frame_view') and bind.get('supplemental_view'):
+                        require(bind['first_frame_view'] != bind['supplemental_view'],
+                                f"{shot['id']}/{bind['asset_id']}: a later view must differ from first_frame_view")
     elif kind == 'assets':
         registry_check(candidate, shot_ids=[s['id'] for s in inputs['storyboard']['items']])
         # Every binding must resolve to an explicit identity and state.
@@ -228,6 +351,14 @@ def check_artifact(candidate, kind, inputs, config):
                 states = {s['state_id']:s for s in assets[bind['asset_id']]['states']}
                 require(bind['state_id'] in states and shot['id'] in states[bind['state_id']]['shot_ids'], 'asset state binding mismatch')
                 require(any(r['required'] and r['state_id'] == bind['state_id'] for r in assets[bind['asset_id']]['media_requirements']), 'bound asset state requires a reference image')
+                if scoped(config['production']):
+                    binding_view(shot, bind, assets[bind['asset_id']], 0)
+                    for cutpoint in bind.get('split_visibility', {}):
+                        binding_view(shot, bind, assets[bind['asset_id']], int(cutpoint))
+                if config['production'].get('prompt_style') == 'dynamic' and bind.get('first_frame_view'):
+                    require(any(r['required'] and r['state_id'] == bind['state_id'] and r['view'] == bind['first_frame_view']
+                                for r in assets[bind['asset_id']]['media_requirements']),
+                            f"{shot['id']}/{bind['asset_id']}: unknown first_frame_view")
     elif kind == 'production_plan':
         from .production_plan import validate_production_plan
         storyboard = bound_storyboard(inputs['storyboard'], inputs['assets'])
@@ -235,6 +366,14 @@ def check_artifact(candidate, kind, inputs, config):
                                  max_panels=config['production']['board_max_panels'],
                                  prompt_style=config['production'].get('prompt_style', 'legacy'))
         require(candidate.get('items') == [dict(s, id=s['video_id']) for s in candidate['segments']], 'production_plan review items must mirror segments')
+        if scoped(config['production']):
+            assets_by_id = {a['id']: a for a in inputs['assets']['items']}
+            shots_by_id = {s['id']: s for s in storyboard['items']}
+            for segment in candidate['segments']:
+                for span in segment['source_spans']:
+                    shot = shots_by_id[span['shot_id']]
+                    for bind in shot['asset_bindings']:
+                        binding_view(shot, bind, assets_by_id[bind['asset_id']], span['source_start_ms'])
         known = {m['reference_key'] for a in inputs['assets']['items'] for m in a['media_requirements'] if m['required']}
         for segment in candidate['segments']:
             require(set(segment['reference_keys']) <= known, 'plan contains unknown reference key')
@@ -254,8 +393,11 @@ def bound_storyboard(storyboard, assets):
             matching = [r for r in asset['media_requirements']
                         if r['state_id'] == binding['state_id'] and r['required']]
             refs.extend(r['reference_key'] for r in matching)
-            if asset['kind'] in ('character', 'prop') and binding.get('visible_in_first_frame') is False:
-                # Select one approved view per missing state, never every turnaround.
+            later_view = (binding.get('visible_in_first_frame') is True and binding.get('first_frame_view')
+                          and binding.get('supplemental_view'))
+            if asset['kind'] in ('character', 'prop') and (
+                    binding.get('visible_in_first_frame') is False or later_view):
+                # Add a later arrival or an explicitly declared view of a visible item.
                 view = binding.get('supplemental_view')
                 choices = [r for r in matching if not view or r['view'] == view]
                 require(choices, f"no approved view for {binding['asset_id']} in {shot['id']}")
