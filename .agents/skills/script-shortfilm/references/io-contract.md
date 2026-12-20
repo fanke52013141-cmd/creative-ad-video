@@ -1,6 +1,8 @@
 # 输入、候选与收据
 
-本包遵从通用 story artifact，不建立只供短片使用的第二套流水线。`duration_seconds` 是秒数；不得以 `duration`、自然语言时长或字符串代替。根工作流和 `video_flow/contracts.py` 是运行时契约来源，本页只为专业字段提供额外含义。若运行时更新，主代理先解决版本差异再锁定任务，工作者不得自行改总标准。
+本页其余字段示例及本目录 story-artifact.schema.json 属于 v0.1 秒制，不能用于校验 v0.2 制作任务。v0.2 以 video_flow/schemas/v02/story.schema.json 和 registry.story_check 为准：场次时长是整数毫秒，精确求和；对白为 speaker_id、text、delivery_note。两种契约以任务包为界，不靠时长或故事内容猜版本。
+
+以下为 v0.1：`duration_seconds` 是秒数；不得以 `duration`、自然语言时长或字符串代替。根工作流和 `video_flow/contracts.py` 是运行时契约来源，本页只为专业字段提供额外含义。若运行时更新，主代理先解决版本差异再锁定任务，工作者不得自行改总标准。
 
 ## 必要输入
 

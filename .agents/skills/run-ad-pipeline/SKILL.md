@@ -1,9 +1,11 @@
 ---
 name: run-ad-pipeline
-description: Continue a creative advertising video run through the config-driven DAG. Use to inspect ready stages, execute Codex Skill tasks, pause at approval gates, retry failed tasks, and preserve artifact lineage.
+description: Legacy advertising V8 only. Continue a creative advertising video run through the config-driven DAG. Use to inspect ready stages, execute Codex Skill tasks, pause at approval gates, retry failed tasks, and preserve artifact lineage.
 ---
 
 # Run Ad Pipeline
+
+> **适用范围：** 历史广告 V8。新建 Video Flow 动态逐镜首帧项目由 `run-video-flow` 按锁定生产配置调度，不加载本页的旧 board/秒数契约。
 
 ## Contract
 
@@ -37,3 +39,7 @@ Output: registered stage artifacts, checkpoint transitions, approvals or a concr
 - A hash mismatch blocks downstream execution and requires a new revision.
 - Final handoff requires `--level delivery`.
 - `outputs/idea_review_feedback.md` is workflow state, not a deliverable: it never enters Artifact/Approval Registries, never appears in the final package, and is not checked by `validate_project.py`.
+
+## 先核版本再操作
+
+先确认当前是 config/pipeline.yaml、scripts/pipeline_engine.py 管理的历史 V8 run。若是新建逐镜首帧任务，交由 run-video-flow 的动态配置；不得把历史目录、旧 SB 任务或人工批准状态迁移进新 run。

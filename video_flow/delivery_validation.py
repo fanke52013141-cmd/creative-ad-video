@@ -277,6 +277,34 @@ def verify_package(path):
                 f'invalid asset bindings: {shot["shot_id"]}')
     segments = _index(_rows(manifest.get('segments'), 'segments', nonempty=True), 'video_id', 'segments')
     boards = _index(_rows(manifest.get('boards'), 'boards', nonempty=True), 'board_id', 'boards')
+    from .transition_routing import HANDOFF_PATH, HANDOFF_ROLE, PROTOCOL, handoff_text, in_segment, post_handles, route_edges
+    transition_opt_in = 'transition_protocol' in manifest
+    approved_routes = []
+    if transition_opt_in:
+        require(dynamic and manifest['transition_protocol'] == PROTOCOL, 'unknown delivery transition protocol')
+        supplied_routes = _rows(manifest.get('transition_routes'), 'transition_routes')
+        require(all(isinstance(r, dict) and isinstance(r.get('edge'), dict) for r in supplied_routes),
+                'invalid delivery transition route')
+        edges = [r['edge'] for r in supplied_routes]
+        try:
+            approved_routes = route_edges(edges, list(segments.values()))
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise FlowError('invalid delivery transition inputs') from exc
+        require(approved_routes == supplied_routes, 'delivery transition routing does not match segment boundaries')
+        expected_handoff = handoff_text(approved_routes)
+        if expected_handoff:
+            require(manifest.get('transition_handoff_path') == HANDOFF_PATH
+                    and files.get(HANDOFF_PATH, {}).get('role') == HANDOFF_ROLE
+                    and texts.get(HANDOFF_PATH) == expected_handoff, 'cross-segment handoff missing or altered')
+        else:
+            require(HANDOFF_PATH not in files and 'transition_handoff_path' not in manifest,
+                    'transition handoff without routed cross-segment cuts')
+    else:
+        require(not any(k in manifest for k in ('transition_routes', 'transition_handoff_path'))
+                and HANDOFF_PATH not in files, 'transition fields without a delivery protocol')
+    require({p for p, f in files.items() if f.get('role') == HANDOFF_ROLE} ==
+            ({HANDOFF_PATH} if HANDOFF_PATH in files else set()), 'duplicate transition handoff payload')
+
     all_spans = {}
     references_by_segment = {}
     voice_references_by_segment = {}
@@ -472,6 +500,34 @@ def verify_package(path):
                 expected.append((f"{row['local_start_ms']/1000:g}–{row['local_end_ms']/1000:g}秒",
                                  f'分镜{n}' if 'span_id' in row else '补时'))
             require(captions == expected, f'prompt time or shot order mismatch: {video_id}')
+        if transition_opt_in:
+            from .dynamic_prompts import no_authored_cut
+            from .transition_routing import row_parts
+            require(segment.get('transition_edges') == in_segment(approved_routes, video_id)
+                    and segment.get('transition_handles') == post_handles(approved_routes, video_id),
+                    f'prompt transition scope mismatch: {video_id}')
+            rendered_lines = body.splitlines()
+            require(len(rendered_lines) == len(segment['timeline']), f'unexpected transition text: {video_id}')
+            for line, timeline_row in zip(rendered_lines, segment['timeline']):
+                if 'span_id' not in timeline_row:
+                    require(line.endswith('】保持结束姿态，不新增动作或对白。'),
+                            f'transition cannot be inserted into padding: {video_id}')
+                    continue
+                prefix, ending, _ = row_parts(segment, timeline_row['span_id'])
+                caption, sep, action = line.partition('】')
+                require(sep and (not prefix or action.startswith(prefix))
+                        and (not ending or action.endswith(ending)),
+                        f'prompt no longer contains approved transition cues: {video_id}')
+                core = action[len(prefix): len(action)-len(ending) if ending else None]
+                require(text(core) and no_authored_cut(core, caption),
+                        f'duplicate or unapproved transition text: {video_id}')
+        else:
+            require('transition_edges' not in segment and 'transition_handles' not in segment,
+                    f'prompt transition fields without a delivery protocol: {video_id}')
+
+        if dynamic and manifest.get('frame_contract') == 'scoped_v1':
+            from .voice_handoff import check_attributed_cues
+            check_attributed_cues(body, segment, dialogue_cues)
         active_voice_ids = set()
         for cue in dialogue_cues:
             cue_id = cue.get('cue_id')
@@ -605,6 +661,9 @@ def verify_package(path):
             'files_checked': len(files), 'images_decoded': image_count,
             'voice_references_checked': len(voices), 'audio_files_checked': audio_count,
             'segments_checked': len(segments),
+            **({'transition_edges_checked': len(approved_routes),
+                'cross_segment_edges_checked': sum(r['execution'] == 'post' for r in approved_routes)}
+               if transition_opt_in else {}),
             'platform_binding_status': 'pending', 'external_result_status': 'unverified',
             'creative_quality_verified': False, 'synthetic': manifest['synthetic'],
             'platform_capacity_checked': limits is not None}

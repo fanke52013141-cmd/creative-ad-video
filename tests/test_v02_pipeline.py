@@ -129,11 +129,20 @@ class V02PipelineTests(unittest.TestCase):
 
     def review_candidate(self,packet):
         target=packet['review_target']
-        return {'type':'review','target_sha256':packet['input_hashes'][target],
+        review = {'type':'review','target_sha256':packet['input_hashes'][target],
                 'coverage':[x.get('id') or x.get('item') for x in packet['inputs'][target]['items']],
                 'verdict':'pass','issues':[],
                 'criteria':[{'name':name,'score':3,'evidence':'Synthetic protocol fixture; no visual or creative certification'}
                             for name in packet['review_criteria']]}
+        if packet.get('review_protocol') and packet['inputs'][target]['type'] == 'media':
+            review['observations'] = []
+            for row in packet['inputs'][target]['items']:
+                path = self.run / row['file']
+                with Image.open(path) as image:
+                    pixel = image.convert('RGB').getpixel((image.width // 2, image.height // 2))
+                review['observations'].append(dict(target_id=row['item'], media_sha256=digest(path),
+                    observation=f'Synthetic fixture: center pixel RGB {pixel}; no creative quality claim.'))
+        return review
 
     def plan_candidate(self,packet):
         storyboard=deepcopy(packet['inputs']['storyboard'])

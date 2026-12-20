@@ -117,7 +117,6 @@ def export_production_package(run, artifacts, output, config):
     require(len(board_index) == len(board_media) and set(board_index) == {b['board_id'] for b in boards},
             'board media coverage mismatch')
     temporary = output.with_name(output.name + '.tmp-' + uuid.uuid4().hex)
-    temporary.mkdir()
     manifest = {'schema_version': '0.2.0', 'package_id': 'PKG-' + uuid.uuid4().hex,
                 'status': 'production_package_ready', 'platform_binding_status': 'pending',
                 'external_result_status': 'unverified', 'board_max_panels': config.get('board_max_panels', 4),
@@ -137,6 +136,20 @@ def export_production_package(run, artifacts, output, config):
                            'asset_bindings': row.get('asset_bindings', [])} for row in shots],
                 'source_content_hashes': {name: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
                     for name, value in artifacts.items() if isinstance(value, dict)}}
+    transition_table = None
+    if dynamic and 'transition_edges' in artifacts['storyboard']:
+        from .transition_contract import validate_storyboard
+        from .transition_routing import HANDOFF_PATH, PROTOCOL, handoff_text, route_edges
+        validate_storyboard(artifacts['storyboard'], artifacts['story'])
+        routes = route_edges(artifacts['storyboard']['transition_edges'], segments)
+        require(plan.get('transition_routes') == routes, 'delivery transition routing differs from storyboard')
+        manifest['transition_protocol'] = PROTOCOL
+        manifest['transition_routes'] = routes
+        transition_table = handoff_text(routes)
+        if transition_table:
+            manifest['transition_handoff_path'] = HANDOFF_PATH
+    if dynamic and config.get('frame_contract') == 'scoped_v1':
+        manifest['frame_contract'] = 'scoped_v1'
     manifest['synthetic'] = config.get('media_mode') == 'mock'
     if bundle:
         platform, provider = bundle['platform'], bundle['provider']
@@ -197,11 +210,30 @@ def export_production_package(run, artifacts, output, config):
         files[relative] = {'path': relative, 'role': role, 'size': target.stat().st_size,
                            'sha256': row['sha256'], **details}
 
+    temporary.mkdir()
     try:
         for directory in (*ASSET_DIRECTORIES.values(), VOICE_DIRECTORY, '分镜板', '_校验'):
             (temporary / directory).mkdir()
-        add_text('剧本.txt', _story_text(story), 'story')
-        add_text('详细分镜.txt', _storyboard_text(shots), 'storyboard')
+        story_text = _story_text(story)
+        if dynamic and artifacts['story'].get('transition_intents'):
+            story_text += '\n镜头接点意图（仅关键节拍）\n'
+            for intent in artifacts['story']['transition_intents']:
+                story_text += (f"{intent['id']}｜{intent['from_scene_id']} → {intent['to_scene_id']}：{intent['purpose']}\n"
+                               f"承接线索：{intent['bridge']}；揭示时机：{intent['reveal']}\n")
+        add_text('剧本.txt', story_text, 'story')
+        board_text = _storyboard_text(shots)
+        if 'transition_protocol' in manifest:
+            from .transition_routing import METHOD_NAMES
+            board_text += '\n接点复审索引（不上传为模型提示词）\n'
+            for route in manifest['transition_routes']:
+                edge = route['edge']
+                destination = '段内生成' if route['execution'] == 'generation' else '跨段剪辑'
+                board_text += (f"{edge['from_shot_id']} → {edge['to_shot_id']}｜"
+                               f"{METHOD_NAMES[edge['method']]}｜{destination}\n"
+                               f"出：{edge['exit_cue']}；入：{edge['entry_cue']}；点：{edge['cut_cue']}\n")
+            if not manifest['transition_routes']:
+                board_text += '本项目没有相邻源镜接点。\n'
+        add_text('详细分镜.txt', board_text, 'storyboard')
         handoff = artifacts.get('voice_handoff', {'voices': [], 'cues': []})
         require(isinstance(handoff, dict) and isinstance(handoff.get('voices'), list)
                 and isinstance(handoff.get('cues'), list), 'invalid voice handoff')
@@ -247,6 +279,9 @@ def export_production_package(run, artifacts, output, config):
                 require(cue['voice_id'] in voice_index
                         and speaker_index.get(cue['speaker_id'], {}).get('voice_id') == cue['voice_id'],
                         f'unknown or mismatched dialogue voice: {cue_id}')
+            if manifest.get('frame_contract') == 'scoped_v1':
+                require(len(cue['video_ids']) == 1 and cue['video_ids'][0] in prompt_index,
+                        f'dialogue cue must name one real segment: {cue_id}')
             cue_index[cue_id] = cue
         # First copy independently required media. Scene-covered requirements are
         # resolved in a second pass so registry order cannot change the outcome.
@@ -423,7 +458,8 @@ def export_production_package(run, artifacts, output, config):
             if handoff.get('voices') or handoff.get('cues'):
                 if dynamic:
                     from .voice_handoff import render_dynamic_voices
-                    prompt_text = render_dynamic_voices(prompt_text, segment_voice_refs, active_cues)
+                    prompt_text = render_dynamic_voices(prompt_text, segment_voice_refs, active_cues,
+                        scoped_segment=segment if manifest.get('frame_contract') == 'scoped_v1' else None)
                 else:
                     prompt_text = render_voice_section(
                         video_id, prompt_text, voices, dialogue_cues,
@@ -482,6 +518,9 @@ def export_production_package(run, artifacts, output, config):
                                          'scene_reference_keys': [
                                              reference['reference_key'] for reference in scene_references
                                          ]})
+        if transition_table:
+            from .transition_routing import HANDOFF_ROLE
+            add_text(HANDOFF_PATH, transition_table, HANDOFF_ROLE)
         listing = [f"制作包：{manifest['package_id']}",
                    ('状态：合成测试制作包；不能作为实际视觉效果验收。' if manifest['synthetic'] else
                     '状态：前期制作包就绪；外部视频效果尚未验证。'),
@@ -495,6 +534,8 @@ def export_production_package(run, artifacts, output, config):
         for kind, directory in ASSET_DIRECTORIES.items():
             category = manifest['asset_categories'][kind]
             listing.append(f"{directory}：{category['count']}项" + ('；不适用。' if not category['count'] else '。'))
+        if transition_table:
+            listing.append('跨生成段剪接与声桥请看剪辑交接.txt，不重复粘贴到视频提示词。')
         listing += ['', '文件清单：', *sorted(files), '交付清单.txt', '_校验/manifest.json', '_校验/validation_report.json']
         add_text('交付清单.txt', '\n'.join(listing), 'delivery_list')
         manifest['files'] = [files[key] for key in sorted(files)]

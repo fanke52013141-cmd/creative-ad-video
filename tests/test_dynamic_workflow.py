@@ -30,7 +30,7 @@ def dynamic_candidate(packet):
                 references=packet['fanout']['references'], timeline=timeline)
 
 
-def run_fixture(base):
+def run_fixture(base, configure=None):
     case = legacy.V02PipelineTests()
     case.prepare(base, dynamic=True)
     for shot in case.fixtures['storyboard']['items']:
@@ -40,6 +40,8 @@ def run_fixture(base):
     for asset in case.fixtures['assets']['items']:
         if asset['kind'] == 'prop':
             asset['display_name'] = '铅笔'
+    if configure is not None:
+        configure(case)
     case.plan_candidate = lambda packet: plan_from_inputs(packet['inputs'], packet['production'])
     case.prompt_candidate = dynamic_candidate
     case.advance()

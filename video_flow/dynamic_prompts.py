@@ -8,6 +8,29 @@ from .contracts import require, text
 _TAG = re.compile(r'[@＠]|\{\{|\}\}|[\r\n]|\[说话人[：:]|【|】')
 _CUT = re.compile(r'硬切|直切|跳切|叠化|溶解|遮挡|匹配切|甩镜|闪切|淡入|淡出|切至|切到|转场至|划像|划变|擦除|切换至|cut\b|dissolve|wipe', re.I)
 
+# The legacy matcher is kept for old locked profiles. In the scoped contract a
+# leaf crossing the lens, natural dissolution, or a *negated* cut is not an edit.
+_EDIT = re.compile(r'硬切|直切|跳切|闪切|匹配切|(?:遮挡|甩镜|遮幅|擦除|划变|划像)转场|'
+                   r'叠化(?:至|到|转场)|溶解(?:至|到|转场)|淡(?:入|出)(?:下一镜|转场)|'
+                   r'(?:镜头|画面|摄影机)切到|切至|切换至|切到(?:下一镜|近景|远景|中景|特写|全景|反打|另一)|'
+                   r'\b(?:hard cut|jump cut|match cut|cut to|dissolve to|wipe to)\b', re.I)
+_NEGATED = re.compile(r'(?:不(?:做|用|要|能|可|是|必|应)?|勿|无(?:需)?|禁止|取消|避免|并非|'
+                      r'\b(?:no|not|without|avoid)(?:\s+(?:a|the))?)(?:进行|使用|采用|出现|安排)?\s*$', re.I)
+_QUOTES = re.compile(r'“[^”]*”|「[^」]*」|"[^"]*"')
+
+
+def explicit_edits(value):
+    value = _QUOTES.sub('', value)
+    return [m for m in _EDIT.finditer(value) if not _NEGATED.search(value[:m.start()])]
+
+
+def motivated_edit(value):
+    for edit in explicit_edits(value):
+        # An edit name alone (e.g. "硬切。") doesn't state *when* it is used.
+        if re.search(r'[一-龥A-Za-z0-9]', value[:edit.start()] + value[edit.end():]):
+            return True
+    return False
+
 
 def _inline(value, field):
     require(text(value) and not _TAG.search(value), f'{field}: expected inline text without tags or speaker blocks')
@@ -38,6 +61,21 @@ def _declarations(segment, references, template):
     return lines, declarations
 
 
+
+_MORE_EDGE_EDIT = re.compile(r'甩镜接切|滚转接切|倒影接切|前景遮挡隐切|淡出淡入|'
+                             r'切换到(?:下一个场景|另一|下镜)|切镜至')
+
+
+def no_authored_cut(action, motion=''):
+    def extra_edits(value):
+        unquoted = _QUOTES.sub('', value)
+        return any(not _NEGATED.search(unquoted[:match.start()]) for match in _MORE_EDGE_EDIT.finditer(unquoted))
+
+    return (not (explicit_edits(action) or explicit_edits(motion) or extra_edits(action) or extra_edits(motion))
+            and not any(tag in action or tag in motion
+                        for tag in ('出镜：', '切点：', '接镜：', '开场承接：', '收尾动作：')))
+
+
 def render_dynamic(candidate, segment, references, mode):
     """The action carries synchronized speech and sound. Metadata stays off-screen."""
     timeline = candidate.get('timeline')
@@ -50,6 +88,7 @@ def render_dynamic(candidate, segment, references, mode):
     continuous = segment.get('generation_style') == 'continuous_take'
     require(not continuous or len(spans) == 1, 'a continuous take must be one shot')
     body = []
+    authored_edges = 'transition_edges' in segment
     for row, planned in zip(timeline, segment['timeline']):
         require(isinstance(row, dict) and all(row.get(k) == planned.get(k) for k in
                 ('local_start_ms', 'local_end_ms', 'span_id', 'padding_id')), 'timeline differs from production plan')
@@ -65,14 +104,31 @@ def render_dynamic(candidate, segment, references, mode):
         require(text(row.get('sound')), 'sound review note required')
         framing = _inline(frame.get('shot_size'), 'shot_size')
         position = _inline(frame.get('camera_position'), 'camera_position')
+        strict = authored_edges or mode.get('frame_contract') == 'scoped_v1'
         if continuous:
-            require(not _CUT.search(action + motion), 'continuous take cannot contain cuts')
+            contains_edit = bool(explicit_edits(action) or explicit_edits(motion)) if strict else bool(_CUT.search(action + motion))
+            require(not contains_edit, 'continuous take cannot contain cuts')
             motion = '一镜到底·' + motion
         title = f'【{when}｜分镜{i+1}｜{framing}·{position}·{motion}】'
         transition = row.get('transition')
-        if i+1 < len(spans) and spans[i]['shot_id'] != spans[i+1]['shot_id']:
+        if authored_edges:
+            from .transition_routing import row_parts
+            prefix, ending, expected_transition = row_parts(segment, planned['span_id'])
+            require(not transition or (expected_transition and transition == expected_transition),
+                    'worker cannot add/replace an approved transition')
+            # Source-scoped author text must not introduce a second cut.
+            require(no_authored_cut(action, motion), 'worker action/camera may not add an unapproved transition')
+            if ending and not expected_transition:
+                require(no_authored_cut(ending.removeprefix('收尾动作：')), 'post handoff cannot issue a generation cut')
+            require(no_authored_cut(prefix.removeprefix('接镜：').removeprefix('开场承接：')),
+                    'incoming shot cue cannot issue a second cut')
+            action = prefix + action
+            if ending:
+                action += ('' if action.endswith(('。', '！', '？', '”', '…', '!', '?', '.')) else '。') + ending
+        elif i+1 < len(spans) and spans[i]['shot_id'] != spans[i+1]['shot_id']:
             transition = _inline(transition, 'transition')
-            require(_CUT.search(transition) and len(transition) > 2, 'transition needs a cue and cut type')
+            has_cue = motivated_edit(transition) if strict else _CUT.search(transition) and len(transition) > 2
+            require(has_cue, 'transition needs a cue and cut type')
             action += ('' if action.endswith(('。', '！', '？', '”', '…', '!', '?', '.')) else '。') + transition
         else:
             require(not transition, 'unexpected cut after final shot or within one take')

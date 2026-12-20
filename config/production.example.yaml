@@ -3,6 +3,7 @@ profile_id: external-import-draft
 media_mode: import
 selected_mode: reference
 prompt_style: dynamic
+frame_contract: scoped_v1
 platform_profile: platforms/seedance25-user-supplied.yaml
 provider_profile: providers/import.yaml
 board_max_panels: 1

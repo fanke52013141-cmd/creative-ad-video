@@ -1,9 +1,11 @@
 ---
 name: advertising-idea-strategy
-description: Turn a user's raw advertising idea or ad-contest brief into a high-impact creative concept AND a ready-to-storyboard ad script. Uses a five-step brain-hole method (insight, tone, story, cliff-jump exaggeration, product placement) and outputs 3 differentiated concepts, then finalizes one into outputs/brief.md and outputs/story.md. Does not produce shot-level storyboards, assets, or image/video prompts.
+description: Legacy advertising V8 only. Turn a user's raw advertising idea or ad-contest brief into a high-impact creative concept AND a ready-to-storyboard ad script. Uses a five-step brain-hole method (insight, tone, story, cliff-jump exaggeration, product placement) and outputs 3 differentiated concepts, then finalizes one into outputs/brief.md and outputs/story.md. Does not produce shot-level storyboards, assets, or image/video prompts.
 ---
 
 # 广告创意 + 剧本生成
+
+> **适用范围：** 历史广告 V8。新建 Video Flow 动态逐镜首帧项目由 `run-video-flow` 按锁定生产配置调度，不加载本页的旧 board/秒数契约。
 
 ## 流程定位
 
@@ -60,3 +62,7 @@ description: Turn a user's raw advertising idea or ad-contest brief into a high-
 - 是比赛类的，比赛命题和约束已记录。
 - brief.md 与 story.md 均无镜头编号、资产、提示词内容泄漏。
 - 修订模式下，输出必须逐条覆盖反馈文件的每一条 P0/P1 问题，且不破坏「值得保留」清单。
+
+## 创意筛选
+
+三个方案必须分别改变受众洞察、戏剧动作或卖点的证明方式，不能只换风格。每个方案写一个让观众看得见的产品作用和一个必须等到后面才揭晓的信息；未获证实的功效或广告文字占位要明确标记。

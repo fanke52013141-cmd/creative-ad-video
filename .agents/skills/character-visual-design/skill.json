@@ -3,10 +3,10 @@
   "slug": "character-visual-design",
   "version": "1.0.1",
   "entry": "SKILL.md",
-  "summary": "为每个角色状态生成一张 21:9 角色转面参考图的中文提示词，锁定同一角色的剪影、服装与多角度外观。",
+  "summary": "按当前角色状态及指定视图锁定脸、体型和服装；单项生产不默认做转面板。",
   "origin": "self-with-research",
   "source": "用户提供提示词与经核实公开专家资料",
-  "updated": "2026-11-18",
+  "updated": "2026-12-20",
   "category": "视频制作/资产设计",
   "status": "draft",
   "validation": "结构校验与作者桌面案例；独立前向与实际生成待测试"

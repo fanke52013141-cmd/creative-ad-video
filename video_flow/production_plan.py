@@ -77,7 +77,7 @@ def _dynamic_mode(shot):
     return mode
 
 
-def _dynamic_groups(pieces, platform, low, high, target):
+def _dynamic_groups(pieces, platform, low, high, target, *, post_boundaries=()):
     """Minimize requests, then continuity breaks, padding and target overrun.
 
     Work backwards so a near-full first group need not strand a two-second
@@ -98,7 +98,8 @@ def _dynamic_groups(pieces, platform, low, high, target):
             shot = part['shot']
             if j > i and (mode != 'adaptive' or _dynamic_mode(shot) != 'adaptive'
                           or not platform['supports_multi_shot'] or part['start'] > 0
-                          or first['scene_id'] != shot['scene_id']):
+                          or first['scene_id'] != shot['scene_id']
+                          or (pieces[j-1]['shot']['shot_id'], shot['shot_id']) in post_boundaries):
                 break
             total += part['end'] - part['start']
             extras.update(_supplemental_references(shot))
@@ -192,7 +193,10 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
         for start, end in _split_shot(shot, split_limit):
             pieces.append({'shot': shot, 'start': start, 'end': end})
     if dynamic:
-        groups = _dynamic_groups(pieces, platform, low, high, target)
+        from .transition_routing import needs_post
+        post_boundaries = {(e['from_shot_id'], e['to_shot_id']) for e in storyboard.get('transition_edges', [])
+                           if needs_post(e)}
+        groups = _dynamic_groups(pieces, platform, low, high, target, post_boundaries=post_boundaries)
     else:
         groups, current, total = [], [], 0
         for piece in pieces:
@@ -270,6 +274,13 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
                                'reading_order': [p['panel_id'] for p in block], 'panels': block,
                                'reference_keys': list(dict.fromkeys(ref for p in block for ref in p['reference_keys']))})
     result = {'schema_version': '0.2.0', 'type': 'production_plan', 'segments': segments, 'boards': boards}
+    if dynamic and 'transition_edges' in storyboard:
+        from .transition_routing import in_segment, post_handles, route_edges
+        routes = route_edges(storyboard['transition_edges'], segments)
+        result['transition_routes'] = routes
+        for segment in segments:
+            segment['transition_edges'] = in_segment(routes, segment['video_id'])
+            segment['transition_handles'] = post_handles(routes, segment['video_id'])
     validate_production_plan(result, storyboard, platform, max_panels=max_panels,
                              prompt_style=prompt_style)
     return result
@@ -452,4 +463,16 @@ def validate_production_plan(plan, storyboard, platform, *, max_panels=4,
             if span['source_start_ms'] > 0:
                 require(text(_boundary_state(shot_map[span['shot_id']], span['source_start_ms'])),
                         f"{span['span_id']}: continuation needs a distinct split state")
+    if dynamic and 'transition_edges' in storyboard:
+        from .transition_routing import in_segment, post_handles, route_edges
+        routes = route_edges(storyboard['transition_edges'], segments)
+        require(plan.get('transition_routes') == routes, 'plan transition routing differs from approved storyboard')
+        for segment in segments:
+            require(segment.get('transition_edges') == in_segment(routes, segment['video_id']),
+                    'segment transition edges differ from approved routing')
+            require(segment.get('transition_handles') == post_handles(routes, segment['video_id']),
+                    'segment transition handles differ from approved routing')
+    else:
+        require('transition_routes' not in plan and all('transition_edges' not in s and 'transition_handles' not in s for s in segments),
+                'transition routing requires an approved dynamic storyboard')
     return plan

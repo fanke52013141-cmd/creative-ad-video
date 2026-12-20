@@ -11,12 +11,17 @@ import json
 import shutil
 import uuid
 import yaml
-from .contracts import (FlowError, require, brief_check, artifact_check, review_check, text,
+from .contracts import (FlowError, require, brief_check, artifact_check, review_check, review_v1_check, validate_item_feedback, text,
                         media_item_check, media_check, fanout_set_check, video_prompt_check)
 from .storage import read, write, digest, tree_digest, inside, transaction
 
 ROOT = Path(__file__).resolve().parents[1]
 GENESIS = 'GENESIS'
+REVIEW_V1 = 'item-evidence-v1'
+
+
+def current_protocol(workflow):
+    return workflow.get('review_protocol') == REVIEW_V1
 
 
 def event_digest(ev):
@@ -109,6 +114,7 @@ def initialize(run, brief, approval='key_decisions', root=ROOT, media=False, pro
     dynamic = production is not None and production['production'].get('prompt_style') == 'dynamic'
     workflow = materialize_workflow(workflow, production is not None, dynamic=dynamic)
     if production:
+        workflow['review_protocol'] = REVIEW_V1  # content-hashed in the immutable workflow snapshot
         workflow['repair_limit'] = production['production']['repair_limit']
     elif media:
         workflow = dict(workflow, delivery_level=workflow.get('delivery_level_media', 'preproduction_text_and_reference_media'))
@@ -204,6 +210,13 @@ def ready_rows(workflow, state):
                 continue
         elif entry['status'] != 'pending':
             continue
+        if current_protocol(workflow):
+            if row.get('fanout') and 'item_states' in entry:
+                if not any(c['status'] == 'pending' and c['attempts'] <= workflow['repair_limit']
+                           for c in entry['item_states'].values()):
+                    continue
+            elif not row.get('fanout') and entry['attempts'] > workflow['repair_limit']:
+                continue
         def available(dep):
             status = state['stages'][dep]['status']
             return status == 'submitted' if row.get('reviews') == dep else status == 'accepted'
@@ -231,6 +244,25 @@ def status(run):
         result['ready_items'] = {row['id']: [item['item'] for item in fanout_queue(run, state, row)
                                            if state['stages'][row['id']].get('item_states', {}).get(item['item'], {}).get('status', 'pending') == 'pending']
                                  for row in ready if row.get('fanout')}
+    if current_protocol(workflow):
+        result['blocked'] = []
+        limit = workflow['repair_limit']
+        for stage, entry in state['stages'].items():
+            cells = entry.get('item_states', {None: entry})
+            for item, cell in cells.items():
+                block = None
+                if cell['status'] in ('needs_input', 'tool_blocked'):
+                    # This field describes the current pause only. Stale prior events are historical.
+                    wait = state['tasks'][cell['task_id']]['pause']
+                    block = dict(kind=cell['status'], task_id=cell['task_id'], reason=wait['reason'])
+                elif cell['status'] == 'pending' and cell['attempts'] > limit:
+                    block = dict(kind='repair_budget_exhausted', attempts=cell['attempts'], max_attempts=limit + 1)
+                if block is not None:
+                    result['blocked'].append(dict(stage=stage, **({'item': item} if item else {}), **block))
+        # ready_rows already filters stages; filter individual siblings on the same budget.
+        for stage, items in result['ready_items'].items():
+            cells = state['stages'][stage].get('item_states', {})
+            result['ready_items'][stage] = [key for key in items if cells.get(key, {}).get('attempts', 0) <= limit]
     return result
 
 
@@ -296,6 +328,15 @@ def dispatch(run, stage, item=None, executor_type='agent'):
         for key in row['inputs']:
             packet['inputs'][key] = artifact(run, state, key)
             packet['input_refs'][key] = state['artifacts'][key].copy()
+        if row.get('reviews') and current_protocol(workflow):
+            packet['review_protocol'] = REVIEW_V1
+            if packet['inputs'][row['reviews']].get('type') == 'media':
+                packet['evidence_contract'] = ('Open each current target file. Provide observations '
+                    '[{target_id,media_sha256,observation}], one concrete visible detail per image. '
+                    'Cannot inspect? Pause as needs_input/tool_blocked; never submit a visual pass.')
+            if packet['inputs'][row['reviews']].get('type') in ('media', 'fanout_set'):
+                packet['repair_contract'] = ('On revise, repair={scope:"items",target_ids:[...]}, with matching '
+                    'issue target_ids; only an explicitly global correction uses {scope:"all",reason:"..."}.')
         if stage in ('story', 'story_review') and state.get('story_source'):
             ref = state['story_source'].copy()
             packet['inputs']['story_source'] = {'text': inside(run, ref['path'], True).read_text(encoding='utf-8'), **ref}
@@ -388,6 +429,8 @@ def dispatch_item(run, state, workflow, row, item, executor_type='agent'):
             require(config['production']['media_mode'] == 'mock', 'media requires import-media; automatic image provider is not registered')
         artifacts = {key: artifact(run, state, key) for key in row['inputs']}
         packet['inputs'], references = slice_packet(row, spec, artifacts, run, config)
+        if row['fanout']['mode'] == 'per_board' and config['production'].get('prompt_style') == 'dynamic':
+            spec = packet['inputs']['production_plan']['boards'][0]
         packet['fanout'].update(spec=spec, references=references, revision=cell['attempts']+1)
         packet['executor_type'] = executor_type
         packet['fanout']['profile'] = config['provider']
@@ -404,7 +447,25 @@ def dispatch_item(run, state, workflow, row, item, executor_type='agent'):
     if feedback and cell['attempts'] > 0:
         path = inside(run, feedback['path'], True)
         require(digest(path) == feedback['sha256'], 'feedback hash mismatch')
-        packet['repair_feedback'] = read(path)
+        feedback_value = read(path)
+        if current_protocol(workflow):
+            r = feedback_value.get('repair', {})
+            if r.get('scope') == 'all' or item in r.get('target_ids', []):
+                # Cropping the inline review avoids exposing sibling observations or issues.
+                issues = []
+                for issue in feedback_value['issues']:
+                    keys = issue.get('target_ids')
+                    if keys is None:  # unscoped issues are legal only with explicit global repair
+                        issues.append(dict(issue))
+                    elif item in keys:
+                        issues.append(dict(issue, target_ids=[item]))
+                packet['repair_feedback'] = {
+                    'item': item, 'scope': r['scope'], 'issues': issues,
+                    'observations': [v for v in feedback_value.get('observations', []) if v['target_id'] == item]}
+                if r['scope'] == 'all':
+                    packet['repair_feedback']['reason'] = r['reason']
+        else:
+            packet['repair_feedback'] = feedback_value
     packet['input_hashes'] = {k: v['sha256'] for k, v in packet['input_refs'].items()}
     path = run / 'tasks' / (task_id + '.json')
     write(path, packet)
@@ -550,7 +611,9 @@ def submit(run, task_id):
         if row.get('reviews'):
             target = row['reviews']
             review_check(candidate, task['inputs'][target], task['input_hashes'][target], row['criteria'])
-            if state.get('version') == '0.2.0':
+            if current_protocol(workflow):
+                review_v1_check(candidate, task['inputs'][target], lambda r: digest(inside(run, r['file'], True)))
+            elif state.get('version') == '0.2.0':
                 for issue in candidate['issues']:
                     if 'target_ids' in issue:
                         require(isinstance(issue['target_ids'], list) and all(text(x) for x in issue['target_ids']), 'target_ids must be a string array')
@@ -635,13 +698,15 @@ def media_revise(state, workflow, target, review_ref, review, run=None):
     """A revise on a fanout media artifact reopens only the items the review cites."""
     entry = state['stages'][target]
     require('item_states' in entry, 'media stage lost its item queue')
-    if state.get('version') == '0.2.0':
+    if current_protocol(workflow):
+        cited = validate_item_feedback(review, set(entry['item_states']))
+    elif state.get('version') == '0.2.0':
         cited = {item for issue in review.get('issues', []) for item in issue.get('target_ids', [])}
         require(cited <= set(entry['item_states']), 'review cites unknown target_ids')
     else:
         cited = {item for item in entry['item_states']
                  if any(item in str(issue.get('location', '')) for issue in review.get('issues', []))}
-    reset = cited or set(entry['item_states'])
+    reset = cited if current_protocol(workflow) else (cited or set(entry['item_states']))
     for item in reset:
         cell = entry['item_states'][item]
         if cell.get('task_id'):
@@ -681,23 +746,46 @@ def approve(run, stage, actor, reason):
     return status(run)
 
 
-def retry(run, task_id, reason):
-    """Record a tool failure/needs-input without pretending a candidate was submitted."""
+def retry(run, task_id, reason, kind='rework'):
+    """Content rework consumes an attempt; dependency pauses retain the same pending operation."""
     require(text(reason), 'retry reason required')
     with transaction(run) as state:
         workflow = standard(run, state)
         entry, task = task_load(run, state, task_id)
         require(entry['status'] in {'running', 'dispatched'}, 'only active tasks can retry')
         row = next(x for x in workflow['stages'] if x['id'] == task['stage'])
-        entry['status'] = 'stale'
+        require(kind in ('rework', 'needs_input', 'tool_blocked'), 'unknown retry kind')
         stage = state['stages'][row['id']]
-        if 'item_states' in stage:
-            cell = stage['item_states'][entry['item']]
-            stage['item_states'][entry['item']] = {'status': 'pending', 'attempts': cell['attempts'], 'task_id': None}
-            stage['status'] = 'in_progress'
+        cell = stage['item_states'][entry['item']] if 'item_states' in stage else stage
+        if kind != 'rework':
+            require(current_protocol(workflow), 'historical run does not support resumable pauses')
+            entry['pause'] = dict(reason=reason, previous=entry['status'])
+            entry['status'] = cell['status'] = kind
+            event(state, 'pause', task_id=task_id, kind=kind, reason=reason)
         else:
-            stage.update(status='pending', task_id=None)
-        event(state, 'retry', task_id=task_id, reason=reason)
+            entry['status'] = 'stale'
+            cell.update(status='pending', task_id=None)
+            event(state, 'retry', task_id=task_id, reason=reason)
+    return status(run)
+
+
+def resume(run, task_id, reason):
+    """Continue the original operation, never authorize generation or accept a candidate."""
+    require(text(reason), 'resume requires a resolution')
+    with transaction(run) as state:
+        integrity(run, state)
+        entry, task = task_load(run, state, task_id)
+        require(entry['status'] in ('needs_input', 'tool_blocked'), 'task is not paused')
+        stage = state['stages'][task['stage']]
+        cell = stage['item_states'][entry['item']] if 'item_states' in stage else stage
+        previous = entry['pause']['previous']
+        require(previous in ('dispatched', 'running'), 'invalid pause origin')
+        for key, ref in task['input_refs'].items():
+            current = state.get('story_source') if key == 'story_source' else state['artifacts'].get(key)
+            require(current == ref, 'input revision changed; invalidate and dispatch instead')
+        del entry['pause']
+        cell['status'] = entry['status'] = previous
+        event(state, 'resume', task_id=task_id, reason=reason)
     return status(run)
 
 
@@ -929,7 +1017,11 @@ def audit(run):
                 target_name = task['review_target']
                 ref = state['artifacts'].get(target_name)
                 require(ref is not None, 'missing review target artifact')
-                review_check(candidate, read(inside(run, ref['path'], True)), task['input_hashes'][target_name], row['criteria'])
+                target = artifact(run, state, target_name)
+                review_check(candidate, target, task['input_hashes'][target_name], row['criteria'])
+                if current_protocol(workflow):
+                    require(ref['sha256'] == task['input_hashes'][target_name], 'review targets an older aggregate revision')
+                    review_v1_check(candidate, target, lambda r: digest(inside(run, r['file'], True)))
             elif row.get('fanout') and row.get('item_artifact', 'media_item') == 'media_item':
                 if state.get('version') == '0.2.0':
                     from .production_runtime import accept_item

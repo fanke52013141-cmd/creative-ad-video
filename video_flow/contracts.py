@@ -1,6 +1,8 @@
 """Deterministic domain checks; they do not grade creative merit."""
 from __future__ import annotations
 import math
+import re
+import unicodedata
 
 
 class FlowError(ValueError):
@@ -135,3 +137,82 @@ def review_check(review, target, target_hash, required_criteria):
         require(all(x["score"] >= 3 for x in criteria), "pass cannot contain scores below 3")
     names = [x['name'] for x in criteria]
     require(len(names) == len(set(names)) and set(names) == set(required_criteria), 'review must cover exactly the required criteria')
+
+
+# This is a mechanical evidence contract, not an authenticity or aesthetic score.
+# Keep it deliberately modest: no arbitrary minimum prose length or language rule.
+_EMPTY_OBSERVATIONS = {
+    'ok', 'okay', 'pass', 'passed', 'done', 'checked', 'verified', 'all good', 'good',
+    'n/a', 'na', 'none', 'unknown', 'todo', 'tbd', 'placeholder', 'not checked',
+    '已检查', '已经检查', '检查通过', '已审核', '已查看', '通过', '正常', '无问题',
+    '全部通过', '无', '未知', '待补', '待填写', '占位', '已确认', '符合要求',
+}
+
+
+def substantive(value):
+    if not text(value):
+        return False
+    # Catch punctuation/case variants of boilerplate, not legitimate similar sentences.
+    normalized = unicodedata.normalize('NFKC', value).casefold().strip(' \t\n\r.。!！:：…')
+    normalized = ' '.join(normalized.split())
+    return bool(re.search(r'[^\W_]', normalized)) and normalized not in _EMPTY_OBSERVATIONS
+
+
+def validate_item_feedback(review, expected):
+    """Explicit scopes prevent an empty/mistyped local repair from reopening everything."""
+    def ids(value):
+        require(isinstance(value, list) and value and all(text(x) for x in value)
+                and len(set(value)) == len(value) and set(value) <= expected,
+                'target_ids must be nonempty, unique, known fanout IDs')
+        return set(value)
+    cited = set()
+    for issue in review['issues']:
+        if 'target_ids' in issue:
+            cited.update(ids(issue['target_ids']))
+    if review['verdict'] == 'pass':
+        require('repair' not in review, 'pass cannot request a repair scope')
+        return set()
+    repair = review.get('repair')
+    require(isinstance(repair, dict) and repair.get('scope') in {'items', 'all'},
+            'fanout revise needs explicit repair scope items or all')
+    if repair['scope'] == 'all':
+        require(substantive(repair.get('reason')) and 'target_ids' not in repair,
+                'global repair requires a specific reason and no target_ids')
+        return expected
+    chosen = ids(repair.get('target_ids'))
+    require(review['issues'] and all('target_ids' in issue for issue in review['issues'])
+            and chosen == cited, 'item repair needs matching issue target_ids for each selected item')
+    return chosen
+
+
+def review_v1_check(review, target, current_media_hash=None):
+    """Supplement baseline review_check for newly locked production protocols only."""
+    require(all(substantive(x['evidence']) for x in review['criteria']),
+            'criterion evidence cannot be a placeholder')
+    if target['type'] not in {'media', 'fanout_set'}:
+        expected = {x.get('id') or x.get('item') for x in target['items']}
+        for issue in review['issues']:
+            if 'target_ids' in issue:
+                ids = issue['target_ids']
+                require(isinstance(ids, list) and ids and all(text(x) for x in ids)
+                        and len(ids) == len(set(ids)) and set(ids) <= expected,
+                        'invalid or unknown issue target_ids')
+    else:
+        validate_item_feedback(review, {x['item'] for x in target['items']})
+    if target['type'] != 'media':
+        return
+    obs = review.get('observations')
+    require(isinstance(obs, list) and all(isinstance(x, dict) for x in obs),
+            'media review requires per-target observations')
+    expected = {row['item']: row for row in target['items']}
+    ids = [x.get('target_id') for x in obs]
+    require(all(text(x) for x in ids) and len(set(ids)) == len(ids) and set(ids) == set(expected),
+            'observations must cover exactly all target IDs, once each')
+    for item in obs:
+        row = expected[item['target_id']]
+        require(item.get('media_sha256') == row['sha256']
+                and current_media_hash is not None and current_media_hash(row) == row['sha256'],
+                'review evidence media hash mismatch: ' + row['item'])
+        detail = item.get('observation')
+        require(substantive(detail) and detail.strip() not in (row['item'], row['file'], row['sha256']),
+                'missing or placeholder visual observation: ' + row['item'])

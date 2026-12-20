@@ -1,9 +1,11 @@
 ---
 name: advertising-idea-review
-description: Review an ad brief and script (outputs/brief.md and outputs/story.md) before human approval. Extracts the ad's world rule, runs an eight-dimension structural review (logic, dialogue, character, brand necessity, emotion pacing, audiovisual function, AI-production leverage, culture/ethics), presents a graded diagnosis in conversation, and writes a machine-readable issue list to outputs/idea_review_feedback.md for the revision loop. Only advises; it never approves or blocks.
+description: Legacy advertising V8 only. Review an ad brief and script (outputs/brief.md and outputs/story.md) before human approval. Extracts the ad's world rule, runs an eight-dimension structural review (logic, dialogue, character, brand necessity, emotion pacing, audiovisual function, AI-production leverage, culture/ethics), presents a graded diagnosis in conversation, and writes a machine-readable issue list to outputs/idea_review_feedback.md for the revision loop. Only advises; it never approves or blocks.
 ---
 
 # 广告方案审查
+
+> **适用范围：** 历史广告 V8。新建 Video Flow 动态逐镜首帧项目由 `run-video-flow` 按锁定生产配置调度，不加载本页的旧 board/秒数契约。
 
 ## 流程定位
 
@@ -39,3 +41,7 @@ description: Review an ad brief and script (outputs/brief.md and outputs/story.m
 - 每条问题都附带「为什么是问题」+「一个可执行的修复方向」，控制在 3 句以内。
 - 反馈文件必须包含：审查轮次、审查对象修订、P0/P1/P2、值得保留、修订要求。
 - 审查范围有局部指定时，只输出指定维度，不空话填充。
+
+## 可拍的卖点
+
+审查每项卖点有没有角色行为、道具变化或可信的画面证据。把“利益点未被证明”和“镜头提前展示信息”分开记录；给出被影响的节拍和最小修改，不替用户批准。

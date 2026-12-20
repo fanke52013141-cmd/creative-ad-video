@@ -9,9 +9,13 @@ metadata:
 
 # 短片剧本
 
+## 接点交接（动态制作）
+
+**关键剪辑动机。** 给需要提前铺垫的相邻节拍写明前后关系、观众眼耳跟随什么、下一刻才能发现什么。例：古代马蹄将落，今日跑鞋落在相同位置，意图是让观众把古今听成同一步，不是让马变成人。普通场景不逐镜写术语；镜号、实际切点、片段分组留给分镜与剪辑。 新项目在顶层 `transition_intents` 只登记这类关键意图：`id / from_scene_id / to_scene_id / purpose / bridge / reveal`。新版动态任务没有关键接点时写空数组，不捏造；缺该字段的旧运行继续原格式。
+
 ## 动态制作优先规则
 
-在 v0.2 任务中以 video_flow/schemas/v02/story.schema.json 为准，覆盖下面通用协议的秒数示例。场次写 id、scene_goal、action、location、time、characters、dialogue 和整数 duration_ms，不提交 duration_seconds。对白逐句写 speaker_id、text、delivery_note，静默场次使用空列表。完整对白留在剧本，视频阶段把它放回说话动作里。导入剧本保留已知事实和原台词，不重写用户已经定稿的故事。
+先认锁定任务契约。v0.2 制作使用 video_flow/schemas/v02/story.schema.json：候选注明 schema_version=0.2.0，各场有 id、scene_goal、action、location、time、characters、dialogue 和正整数 duration_ms。合计须精确等于 brief.duration_seconds 换算的毫秒数；场次不再交 duration_seconds。对白逐句给 speaker_id、text、delivery_note，静默场次填空列表。未选制作配置的 v0.1 任务沿用 duration_seconds；不改已锁定的旧 run。导入定稿保留已知事实和原台词；冲突单列，不代用户改稿。
 
 新创作先读[创意开发与试写](references/创意开发与试写.md)。已给定故事时只诊断，不重复提案。
 
@@ -30,7 +34,7 @@ metadata:
 2. 阅读 [方法与决策](references/method.md)，确定常规行动、关系片段、无对白或开放结尾分支。提出两个不同的行动方案，按可视性、因果和时长选择一个，留下选择理由。
 3. 建立人物初始策略、外部目标、对手或环境阻力、关键选择、最后可见结果。主题是供人物争执的命题，不是结尾必须念出的标语。
 4. 列场景必要性、进入状态、行动、退出状态及删场影响。没有必要性的场景先删、并或改；微小的关系变化也要有画面证据。
-5. 写场景候选，每个 item 必须有稳定 id、scene_goal、具体 action、秒数 duration_seconds、dialogue。无对白写空数组，不写“略”。禁止用镜头形容词替代事件。
+5. 写场景候选，沿用稳定 id，以 scene_goal 写观众应得到什么，以 action 写角色实际怎么做，以 dialogue 写台词；时长按上方锁定版本。若有误会、私读或展示，分清“谁先知道”和“观众何时才该知道”，只在相关场次说明。无对白写空数组，不写“略”。禁止用镜头形容词替代事件。
 6. 按动作、对白、停顿和转场逐项估时；按硬约束修订。核对总时长与人物、物件、信息连续性，按 [修复手册](references/repair.md) 定位缺陷。
 7. 提交通用 artifact 和工作收据，列出已执行机械检查、待独立评审内容、风险与偏离。自检只说明证据，不标 accepted，不写用户批准，不修改总 checkpoint。
 
