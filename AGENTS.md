@@ -1,21 +1,21 @@
-# Video Flow
+# Video Flow 硬性执行锁（HARD GATE — 最高优先级）
 
-This repository contains the general video execution standard and the inherited advertising V8 implementation.
+> 任何涉及视频创作、广告、短片、短剧、剧本、分镜、美术设定、生图、视频提示词的请求，**必须严格遵守以下 4 条铁律，违背即任务失败**：
 
-- New runs use `python -m video_flow` and `config/workflow.yaml`, the sole stage/dependency source for the new standard. `config/pipeline.yaml` governs only V8 commands. Never mix checkpoints.
-- The main agent owns routing, dispatch, acceptance and user decisions. Delegate professional tasks to fresh-context subagents using the generated task packet, selected skill and necessary references. User authorization includes delegation.
-- Invoke the locked skill. Workers write their candidate and receipt; they cannot accept their own work or sign user approvals.
-- Validate task IDs, input/skill hashes, schemas and independent review coverage. A pass label cannot override blocking issues or missing coverage.
-- Distinguish mechanical validation from creative quality. Report unexecuted checks and unsupported routes honestly.
-- Revisions are immutable; upstream changes invalidate descendants.
-- V1 delivers preproduction text. Provider duration/frame/text/product restrictions belong to profiles, not the universal standard. No paid generation or publishing is implied.
-- V0.2 is explicitly selected with --production-config and --media; read docs/contracts-v02.md. It delivers portable TXT/reference-image packages using reviewed imports or offline mock fixtures. Paid image-provider execution and external video generation are not enabled by this selection.
-- Imported story sources must be hash-verified and shared with both writer and reviewer. Deterministic media import uses its declared import operation identity; do not fabricate a spawned agent identity.
-- Media fanout (`--media` runs) is one bounded task per item: dispatch a single item, spawn a fresh worker per item, one image per task. Revisions reopen only cited items; never merge items into one image or one context.
-- Use the user-supplied skill-building-expert for skill construction. Professional packages target 10,000-20,000 original Chinese characters across entrypoint, references and evaluation prose. Keep the entrypoint concise; do not pad or invent research/results.
-- Keep real runs out of git; tests and committed examples use synthetic inputs.
+1. **严禁直接自由发挥（DO NOT FREELANCE）**：
+   - 禁止主 Agent 在聊天框直接编写剧本、分镜、视觉设定、视频提示词。
+   - 禁止主 Agent 直接调用生图工具，禁止在仓库根目录创建散装创作文件（如 `story.md`、`storyboard.md`、`*.png`、`outputs/`）。
+2. **唯一允许的第一动作（SINGLE ENTRYPOINT）**：
+   - 收到用户创作请求、补充回复、或任意子任务结束后，**第一件事必须且只能执行**：
+     - 续跑或查看当前活跃项目：`python -m video_flow drive`
+     - 明确开始全新项目：`python -m video_flow drive --new`
+   - 严禁绕过 `drive` 凭记忆自行推进阶段或跳过评审。
+3. **机械服从 `drive` 返回指令（OBEY DIRECTIVE LITERALLY）**：
+   - 只执行 `drive` 输出 JSON 指定的动作，严守本步 `forbidden_now` 列表。
+   - 派发子 Agent 时必须使用全新上下文（`fork_turns="none"`），原样传入 `drive` 给出的 `spawn_args.prompt`，完成后只用 `complete_command_after_finish`（`complete`）收口；严禁复用作者 ID 作为评审。
+   - 建单统一使用 `init-brief`（自动锁定 `.video_flow_active_run`）。
+4. **遇停必停（HARD STOP FOR USER）**：
+   - 当 `drive` 返回 `"stop_for_user": true`（需求确认、审片批准 `STOP_FOR_USER_APPROVAL`、阻塞、违规 `PROTOCOL_VIOLATION`）时，**必须立即停止所有后续工具调用**，按 `user_message_guide` 向用户汇报并等待明确回复；严禁替用户决定或编造 `approve`。
 
-Verification: `python -m unittest discover -s tests -v`; `python -m video_flow doctor`.
-For new production runs use config/production.example.yaml and docs/contracts-v02.md. Under dynamic mode, use each shot's independent opening frame. Bind frames, supplemental people/props and available voice samples once in the header. Do not repeat static details or tags in the action. Keep dialogue and sound inline. Specify motivated cuts within a multi-shot segment. Export just the prompt and consumed media in each V folder. Preserve earlier locked runs.
-
-Legacy restrictions are documented in docs/legacy-advertising-rules.md.
+*仅当用户明确要求修改本仓库框架代码本身，或明确声明“先纯聊天不建项目”时，才豁免上述流程锁。*
+*仓库自检：`python -m video_flow doctor`；`python -m unittest discover -s tests -v`；`python scripts/check_document_references.py`；`python scripts/check_repository_policy.py`。*

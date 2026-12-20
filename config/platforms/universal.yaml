@@ -1,0 +1,13 @@
+schema_version: '0.2.0'
+profile_id: universal-video-pack
+status: user_supplied
+source: 'Platform-agnostic video creation asset pack (universal IR + per-shot opening frames + segment prompts).'
+verified_at: null
+modes:
+  reference:
+    min_duration_ms: 4000
+    max_duration_ms: 30000
+    max_continuous_take_duration_ms: 45000
+    max_images: 30
+    supports_multi_shot: true
+    supports_audio: true

@@ -114,7 +114,7 @@ style 首版被独立评审判 revise（2×P1：S03 声音事件次序与锁定�
 
 - `docs/contracts.md` 已补一句字段类型说明：除 `shot_ids` 为字符串数组外，其余必填字段均为非空字符串。
 - 哈希手抄错误出现两次；协议上已要求工作者用脚本复制哈希而非手抄（adapters 建议级，不改引擎）。
-- 试用后的仓库级 `scripts/audit_video_skills.py` 复查发现 storyboard-direction 包声明与内容不符：SKILL.md 与两个案例引用的契约模式、四份合成样例 JSON 与包内验证脚本从未创建（schemas、scripts 目录为空）。已按案例文本补齐：两份合成输入与两份分镜样例（coffee 8 镜 30s、silent 10 镜 60s）、契约模式、对接 `video_flow/contracts.py` 的机械回归脚本 `.agents/skills/storyboard-direction/scripts/validate_package.py`（六类故障注入全部被拒），并把 evaluation/README 的验证状态改为与实际一致。此前 run 的锁定快照不受影响。
+- 试用后的仓库级 `scripts/audit_video_skills.py` 复查发现 storyboard-direction 包声明与内容不符：SKILL.md 与两个案例引用的契约模式、四份合成样例 JSON 与包内验证脚本从未创建（schemas、scripts 目录为空）。已按案例文本补齐：两份合成输入与两份分镜样例（coffee 8 镜 30s、silent 10 镜 60s）、契约模式、对接 `video_flow/contracts.py` 的机械回归脚本 `video_flow/skills/storyboard-direction/scripts/validate_package.py`（六类故障注入全部被拒），并把 evaluation/README 的验证状态改为与实际一致。此前 run 的锁定快照不受影响。
 
 ### 诚实边界与未完成
 

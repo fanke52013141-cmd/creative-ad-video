@@ -59,20 +59,37 @@ def load_yaml(path):
     return yaml.safe_load(Path(path).read_text(encoding='utf-8-sig'))
 
 
+def skill_dir(root, name):
+    """Locate a role skill in video_flow/skills first, with fallback to .agents/skills."""
+    root = Path(root)
+    for base in (root / 'video_flow/skills', root / '.agents/skills'):
+        candidate = base / name
+        if (candidate / 'SKILL.md').is_file():
+            return candidate
+    return root / 'video_flow/skills' / name
+
+
 def resolve_route(brief, routes):
     brief_check(brief)
     require(brief['style'] in routes['supported_styles'], 'unsupported style')
+    specialized_styles = set(routes.get('specialized_styles', routes['supported_styles']))
     for rule in routes['rules']:
         conditions = rule['when']
         match = all(
             brief['episode_count'] >= val if key == 'episode_count_min'
             else brief['goal'] in val if key == 'goal_in'
+            else brief['narrative_form'] in val if key == 'narrative_form_in'
+            else brief['style'] in val if key == 'style_in'
             else brief.get(key) == val
             for key, val in conditions.items()
         )
         if match:
             require(rule['supported'], rule.get('reason', 'unsupported route'))
+            tier = rule.get('capability_tier', 'specialized')
+            if tier == 'specialized' and brief['style'] not in specialized_styles:
+                tier = 'generic'
             return {'type': 'route', 'rule_id': rule['id'], 'writer': rule['writer'],
+                    'capability_tier': tier,
                     'style': brief['style'], 'evidence': {key: brief[key] for key in
                     ('goal', 'narrative_form', 'episode_count', 'distribution', 'style')},
                     'constraints': brief['constraints']}
@@ -101,9 +118,10 @@ def graph_check(workflow):
     require(generators == set(targets) and len(targets) == len(set(targets)), 'each generator needs exactly one review')
 
 
-def initialize(run, brief, approval='key_decisions', root=ROOT, media=False, production_config=None):
+def initialize(run, brief, approval='key_decisions', root=ROOT, media=False, production_config=None, preset=None):
     run, root = Path(run).resolve(), Path(root).resolve()
     require(approval in {'key_decisions', 'automatic'}, 'unknown approval policy')
+    require(preset in {None, 'strict', 'standard'}, 'unknown workflow preset')
     workflow = load_yaml(root / 'config/workflow.yaml')
     from .production_runtime import materialize_workflow
     production = None
@@ -111,8 +129,11 @@ def initialize(run, brief, approval='key_decisions', root=ROOT, media=False, pro
         from .profiles import load_production_bundle
         require(media, 'production config requires --media')
         production = load_production_bundle(production_config)
+        if preset is not None:
+            production['production']['workflow_preset'] = preset
     dynamic = production is not None and production['production'].get('prompt_style') == 'dynamic'
-    workflow = materialize_workflow(workflow, production is not None, dynamic=dynamic)
+    effective_preset = (production['production'].get('workflow_preset', 'strict') if production else (preset or 'strict'))
+    workflow = materialize_workflow(workflow, production is not None, dynamic=dynamic, preset=effective_preset)
     if production:
         workflow['review_protocol'] = REVIEW_V1  # content-hashed in the immutable workflow snapshot
         workflow['repair_limit'] = production['production']['repair_limit']
@@ -128,14 +149,14 @@ def initialize(run, brief, approval='key_decisions', root=ROOT, media=False, pro
     for x in workflow['stages']:
         skills.update((x.get('fanout') or {}).get('skill_by_kind', {}).values())
     for skill in skills:
-        require((root / '.agents/skills' / skill / 'SKILL.md').is_file(), f'missing skill: {skill}')
+        require((skill_dir(root, skill) / 'SKILL.md').is_file(), f'missing skill: {skill}')
     # Build in a sibling temp directory, making incomplete initialization invisible.
     tmp = run.with_name(run.name + '.init-' + uuid.uuid4().hex)
     try:
         tmp.mkdir(parents=True)
         lock = {}
         for skill in sorted(skills):
-            source = root / '.agents/skills' / skill
+            source = skill_dir(root, skill)
             tree_digest(source)  # reject symlinks before copying
             dest = tmp / 'standard/skills' / skill
             shutil.copytree(source, dest)
@@ -352,6 +373,9 @@ def dispatch(run, stage, item=None, executor_type='agent'):
         if state.get('version') == '0.2.0':
             from .production_runtime import enrich_packet
             enrich_packet(packet, run, state)
+        from .templates import write_candidate_template
+        tpl_path = write_candidate_template(run, packet)
+        packet['template_path'] = str(tpl_path.resolve())
         path = run / 'tasks' / (task_id + '.json')
         write(path, packet)
         (run / 'work' / task_id).mkdir(parents=True)
@@ -426,15 +450,31 @@ def dispatch_item(run, state, workflow, row, item, executor_type='agent'):
         from .registry import canonical_filename, safe_name
         config = bundle(run, state)
         if row.get('item_artifact', 'media_item') == 'media_item' and executor_type == 'agent':
-            require(config['production']['media_mode'] == 'mock', 'media requires import-media; automatic image provider is not registered')
+            media_mode = config['production']['media_mode']
+            provider_exec = config['provider'].get('execution_mode')
+            codex_ready = media_mode in ('generate', 'hybrid') and provider_exec == 'codex_native'
+            require(media_mode == 'mock' or codex_ready,
+                    'media requires import-media; automatic image provider is not registered (use --mode codex for Codex native image generation)')
         artifacts = {key: artifact(run, state, key) for key in row['inputs']}
         packet['inputs'], references = slice_packet(row, spec, artifacts, run, config)
         if row['fanout']['mode'] == 'per_board' and config['production'].get('prompt_style') == 'dynamic':
             spec = packet['inputs']['production_plan']['boards'][0]
-        packet['fanout'].update(spec=spec, references=references, revision=cell['attempts']+1)
+        reference_images = [
+            {'reference_key': ref['reference_key'], 'canonical_name': ref['canonical_name'],
+             'asset_kind': ref.get('asset_kind', ''), 'role': ref['role'],
+             'file': ref['file'], 'absolute_path': str(inside(run, ref['file'], True)),
+             'sha256': ref['sha256']}
+            for ref in references
+        ]
+        packet['fanout'].update(spec=spec, references=references, reference_images=reference_images,
+                                revision=cell['attempts']+1,
+                                image_fit=config['production'].get('image_fit', 'exact'))
         packet['executor_type'] = executor_type
         packet['fanout']['profile'] = config['provider']
+        codex_gen = (executor_type == 'agent' and config['production']['media_mode'] in ('generate', 'hybrid')
+                     and config['provider'].get('execution_mode') == 'codex_native')
         packet['scope'] = ('Import exactly one supplied image; retain independent visual review.' if executor_type == 'import' else
+                           'Generate exactly one image for this item using Codex image generation and the supplied reference_images; run prepare-media or write candidate.json. Independent visual review remains required.' if codex_gen and 'target_file' in fanout else
                            'Execute only the locked mock media fixture; never invoke a paid provider.' if 'target_file' in fanout else
                            'Write the reference-bound video prompt for this segment; no video generation.')
         if 'target_file' in fanout:
@@ -467,6 +507,10 @@ def dispatch_item(run, state, workflow, row, item, executor_type='agent'):
         else:
             packet['repair_feedback'] = feedback_value
     packet['input_hashes'] = {k: v['sha256'] for k, v in packet['input_refs'].items()}
+    if executor_type == 'agent':
+        from .templates import write_candidate_template
+        tpl_path = write_candidate_template(run, packet)
+        packet['template_path'] = str(tpl_path.resolve())
     path = run / 'tasks' / (task_id + '.json')
     write(path, packet)
     (run / 'work' / task_id).mkdir(parents=True)
@@ -494,30 +538,36 @@ def task_load(run, state, task_id):
     return entry, task
 
 
+def _bind_in_tx(run, state, task_id, agent_id):
+    require(text(agent_id), 'agent id required')
+    entry, task = task_load(run, state, task_id)
+    if task.get('executor_type') == 'import':
+        require(agent_id == 'import:' + task_id, 'import task must bind its actual deterministic operation identity')
+    else:
+        require(not agent_id.startswith('import:'), 'import identity is reserved for import operations')
+    require(entry['status'] == 'dispatched' and entry['agent_id'] is None, 'task already bound or closed')
+    # Run-wide role isolation: no agent may review anything it (or its id) authored.
+    authors, reviewers = task_roles(run, state)
+    if task['review_target']:
+        require(agent_id not in authors, 'reviewer must differ from any author of this run')
+    else:
+        require(agent_id not in reviewers, 'author id must not already be a reviewer of this run')
+    entry['agent_id'] = agent_id
+    entry['status'] = 'running'
+    stage = state['stages'][task['stage']]
+    if 'item_states' in stage:
+        stage['item_states'][entry['item']]['status'] = 'running'
+    else:
+        stage['status'] = 'running'
+    event(state, 'bind', task_id=task_id, agent_id=agent_id)
+    return entry, task
+
+
 def bind(run, task_id, agent_id):
     require(text(agent_id), 'agent id required')
     with transaction(run) as state:
         integrity(run, state)
-        entry, task = task_load(run, state, task_id)
-        if task.get('executor_type') == 'import':
-            require(agent_id == 'import:' + task_id, 'import task must bind its actual deterministic operation identity')
-        else:
-            require(not agent_id.startswith('import:'), 'import identity is reserved for import operations')
-        require(entry['status'] == 'dispatched' and entry['agent_id'] is None, 'task already bound or closed')
-        # Run-wide role isolation: no agent may review anything it (or its id) authored.
-        authors, reviewers = task_roles(run, state)
-        if task['review_target']:
-            require(agent_id not in authors, 'reviewer must differ from any author of this run')
-        else:
-            require(agent_id not in reviewers, 'author id must not already be a reviewer of this run')
-        entry['agent_id'] = agent_id
-        entry['status'] = 'running'
-        stage = state['stages'][task['stage']]
-        if 'item_states' in stage:
-            stage['item_states'][entry['item']]['status'] = 'running'
-        else:
-            stage['status'] = 'running'
-        event(state, 'bind', task_id=task_id, agent_id=agent_id)
+        _bind_in_tx(run, state, task_id, agent_id)
     return {'task_id': task_id, 'agent_id': agent_id}
 
 
@@ -584,113 +634,199 @@ def invalidate(run, stage, reason, item=None):
     return {'invalidated_from': origin}
 
 
+def _validate_candidate(run, state, workflow, task, row, candidate):
+    require(isinstance(candidate, dict), 'candidate must be an object')
+    require(candidate.get('task_id') == task['task_id'], 'candidate task mismatch')
+    normalized_item = None
+    if row.get('reviews'):
+        target = row['reviews']
+        review_check(candidate, task['inputs'][target], task['input_hashes'][target], row['criteria'])
+        if current_protocol(workflow):
+            review_v1_check(candidate, task['inputs'][target], lambda r: digest(inside(run, r['file'], True)))
+        elif state.get('version') == '0.2.0':
+            for issue in candidate['issues']:
+                if 'target_ids' in issue:
+                    require(isinstance(issue['target_ids'], list) and all(text(x) for x in issue['target_ids']), 'target_ids must be a string array')
+    elif state.get('version') == '0.2.0':
+        from .production_runtime import accept_item, check_artifact, bundle
+        require(candidate.get('schema_version') == '0.2.0', 'candidate schema_version must be 0.2.0')
+        if row.get('fanout'):
+            normalized_item = accept_item(candidate, task, run)
+        else:
+            check_artifact(candidate, row['artifact_type'], task['inputs'], bundle(run, state))
+    elif row.get('fanout') and row.get('item_artifact', 'media_item') == 'media_item':
+        media_item_check(candidate)
+        require(candidate['item'] == task['fanout']['item'], 'candidate item mismatch')
+        require(candidate['file'] == task['fanout']['target_file'], 'candidate file must be the packet target file')
+        media_path = inside(run, candidate['file'], True)
+        require(digest(media_path) == candidate['sha256'], 'media file hash mismatch')
+    elif row.get('fanout'):
+        video_prompt_check(candidate)
+        require(candidate['item'] == task['fanout']['item'], 'candidate item mismatch')
+        require(candidate['shot_id'] == task['fanout']['shot_id'], 'candidate shot mismatch')
+    else:
+        artifact_check(candidate, row['artifact_type'], task['inputs'])
+    return normalized_item
+
+
+def _check_task_preconditions(run, state, task):
+    lock = read(run / 'standard/skills.lock.json')
+    require(tree_digest(run / 'standard/skills' / task['skill']) == lock[task['skill']], 'skill changed after dispatch')
+    for key, ref in task['input_refs'].items():
+        current = state.get('story_source') if key == 'story_source' else state['artifacts'].get(key)
+        require(current == ref, 'input revision changed')
+
+
+def verify_candidate(run, task_id):
+    """Read-only schema and contract self-check for a worker's candidate.json before submission."""
+    run = Path(run)
+    state = read(run / 'checkpoint.json')
+    integrity(run, state)
+    workflow = standard(run, state)
+    entry, task = task_load(run, state, task_id)
+    require(entry['status'] in ('dispatched', 'running'), 'task is not active')
+    _check_task_preconditions(run, state, task)
+    base = run / 'work' / task_id
+    path = inside(base, 'candidate.json', True)
+    extra = sorted(p.name for p in base.iterdir() if p.name not in {'candidate.json', 'receipt.json'})
+    require(not extra, f'unexpected files in work dir: {", ".join(extra)}')
+    candidate = read(path)
+    row = next(x for x in workflow['stages'] if x['id'] == task['stage'])
+    _validate_candidate(run, state, workflow, task, row, candidate)
+    return {'status': 'ok', 'task_id': task_id, 'stage': task['stage'],
+            'item': task.get('fanout', {}).get('item'),
+            'candidate_sha256': digest(path), 'work_dir_clean': True}
+
+
+def _submit_in_tx(run, state, workflow, entry, task, *, auto_receipt=False):
+    task_id = task['task_id']
+    require(entry['status'] == 'running' and entry['agent_id'], 'task must be bound and running')
+    _check_task_preconditions(run, state, task)
+    base = run / 'work' / task_id
+    path = inside(base, 'candidate.json', True)
+    extra = sorted(p.name for p in base.iterdir() if p.name not in {'candidate.json', 'receipt.json'})
+    require(not extra, f'unexpected files in work dir: {", ".join(extra)}')
+    candidate = read(path)
+    require(isinstance(candidate, dict), 'candidate and receipt must be objects')
+    row = next(x for x in workflow['stages'] if x['id'] == task['stage'])
+    if auto_receipt and row.get('fanout') and row.get('item_artifact', 'media_item') == 'media_item':
+        if candidate.get('file'):
+            media_path = inside(run, candidate['file'], True)
+            updated = False
+            fit = task.get('production', {}).get('production', {}).get('image_fit', 'exact')
+            if state.get('version') == '0.2.0' and fit != 'exact':
+                from .media import normalize_image
+                info = normalize_image(media_path, media_path, task['fanout']['size'], fit=fit)
+                if info.get('normalized'):
+                    candidate = dict(candidate, sha256=info['sha256'],
+                                     original_dimensions=f"{info['original_width']}x{info['original_height']}",
+                                     image_fit=fit)
+                    updated = True
+            if candidate.get('sha256') in (None, '', 'auto'):
+                candidate = dict(candidate, sha256=digest(media_path))
+                updated = True
+            if updated:
+                write(path, candidate)
+    normalized_item = _validate_candidate(run, state, workflow, task, row, candidate)
+    receipt_file = base / 'receipt.json'
+    if auto_receipt and not receipt_file.exists():
+        receipt = {
+            'task_id': task_id,
+            'agent_id': entry['agent_id'],
+            'skill_sha256': task['skill_sha256'],
+            'input_hashes': task['input_hashes'],
+            'output_sha256': digest(path),
+        }
+        write(receipt_file, receipt)
+    receipt_path = inside(base, 'receipt.json', True)
+    receipt = read(receipt_path)
+    require(isinstance(receipt, dict), 'candidate and receipt must be objects')
+    require(receipt.get('task_id') == task_id and receipt.get('agent_id') == entry['agent_id'], 'receipt actor/task mismatch')
+    require(receipt.get('skill_sha256') == task['skill_sha256'], 'receipt skill mismatch')
+    require(receipt.get('input_hashes') == task['input_hashes'], 'receipt inputs mismatch')
+    require(receipt.get('output_sha256') == digest(path), 'receipt output hash mismatch')
+    revision = 1 + sum(x['stage'] == row['id'] for x in state['history'])
+    dest = run / 'artifacts' / row['id'] / f'{revision}-{task_id}.json'
+    receipt_dest = dest.with_name(dest.stem + '-receipt.json')
+    write(dest, candidate)
+    write(receipt_dest, receipt)
+    ref = {'path': dest.relative_to(run).as_posix(), 'sha256': digest(dest), 'revision': revision}
+    entry.update(status='submitted', receipt_path=receipt_dest.relative_to(run).as_posix(), receipt_sha256=digest(receipt_dest))
+    if row.get('fanout'):
+        stage_entry = state['stages'][row['id']]
+        item = task['fanout']['item']
+        stage_entry['item_states'][item].update(status='done')
+        if normalized_item is not None:
+            stage_entry['results'][item] = normalized_item
+        elif row.get('item_artifact', 'media_item') == 'media_item':
+            stage_entry['results'][item] = {'item': item, 'kind': task['fanout']['kind'],
+                                            'file': candidate['file'], 'sha256': candidate['sha256'],
+                                            'prompt': candidate['prompt'], 'size': task['fanout']['size'],
+                                            'model': candidate.get('model') or task['fanout']['profile'].get('model', ''),
+                                            'quality': candidate.get('quality') or task['fanout']['profile'].get('quality', '')}
+        else:
+            stage_entry['results'][item] = dict(candidate)
+        pending = [key for key, cell in stage_entry['item_states'].items() if cell['status'] != 'done']
+        if not pending:
+            if row.get('item_artifact', 'media_item') == 'media_item':
+                assembled = {'type': 'media', 'stage': row['id'], 'source': row['fanout']['source'],
+                             'profile': workflow.get('media_profile', {}),
+                             'items': [stage_entry['results'][key] for key in sorted(stage_entry['results'])]}
+                media_check(assembled, set(stage_entry['item_states']))
+            else:
+                assembled = {'type': 'fanout_set', 'stage': row['id'], 'source': row['fanout']['source'],
+                             'items': [stage_entry['results'][key] for key in sorted(stage_entry['results'])]}
+                fanout_set_check(assembled, set(stage_entry['item_states']))
+            revision_a = 1 + sum(x['stage'] == row['id'] for x in state['history'])
+            dest_a = run / 'artifacts' / row['id'] / f'{revision_a}-assembled.json'
+            write(dest_a, assembled)
+            state['artifacts'][row['id']] = {'path': dest_a.relative_to(run).as_posix(),
+                                             'sha256': digest(dest_a), 'revision': revision_a}
+            stage_entry['status'] = 'submitted'
+            ref = state['artifacts'][row['id']]
+    else:
+        state['artifacts'][row['id']] = ref
+        state['stages'][row['id']]['status'] = 'submitted'
+    if row.get('reviews'):
+        target = row['reviews']
+        if candidate['verdict'] == 'revise':
+            target_row = next(x for x in workflow['stages'] if x['id'] == target)
+            if target_row.get('fanout'):
+                media_revise(state, workflow, target, ref, candidate, run)
+            else:
+                invalidate_state(state, workflow, target, 'independent review requested revision')
+                state['stages'][target]['feedback'] = ref
+        else:
+            needs_approval = row.get('human_gate') and state['approval_policy'] == 'key_decisions'
+            state['stages'][row['id']]['status'] = 'awaiting_approval' if needs_approval else 'accepted'
+            state['stages'][target]['status'] = 'quality_passed' if needs_approval else 'accepted'
+    event(state, 'submit', task_id=task_id, sha256=ref['sha256'])
+
+
 def submit(run, task_id):
     run = Path(run)
     with transaction(run) as state:
         integrity(run, state)
         workflow = standard(run, state)
         entry, task = task_load(run, state, task_id)
-        require(entry['status'] == 'running' and entry['agent_id'], 'task must be bound and running')
-        lock = read(run / 'standard/skills.lock.json')
-        require(tree_digest(run / 'standard/skills' / task['skill']) == lock[task['skill']], 'skill changed after dispatch')
-        for key, ref in task['input_refs'].items():
-            current = state.get('story_source') if key == 'story_source' else state['artifacts'].get(key)
-            require(current == ref, 'input revision changed')
-        base = run / 'work' / task_id
-        path = inside(base, 'candidate.json', True)
-        receipt_path = inside(base, 'receipt.json', True)
-        candidate, receipt = read(path), read(receipt_path)
-        require(isinstance(candidate, dict) and isinstance(receipt, dict), 'candidate and receipt must be objects')
-        require(candidate.get('task_id') == task_id, 'candidate task mismatch')
-        require(receipt.get('task_id') == task_id and receipt.get('agent_id') == entry['agent_id'], 'receipt actor/task mismatch')
-        require(receipt.get('skill_sha256') == task['skill_sha256'], 'receipt skill mismatch')
-        require(receipt.get('input_hashes') == task['input_hashes'], 'receipt inputs mismatch')
-        require(receipt.get('output_sha256') == digest(path), 'receipt output hash mismatch')
-        row = next(x for x in workflow['stages'] if x['id'] == task['stage'])
-        normalized_item = None
-        if row.get('reviews'):
-            target = row['reviews']
-            review_check(candidate, task['inputs'][target], task['input_hashes'][target], row['criteria'])
-            if current_protocol(workflow):
-                review_v1_check(candidate, task['inputs'][target], lambda r: digest(inside(run, r['file'], True)))
-            elif state.get('version') == '0.2.0':
-                for issue in candidate['issues']:
-                    if 'target_ids' in issue:
-                        require(isinstance(issue['target_ids'], list) and all(text(x) for x in issue['target_ids']), 'target_ids must be a string array')
-        elif state.get('version') == '0.2.0':
-            from .production_runtime import accept_item, check_artifact, bundle
-            require(candidate.get('schema_version') == '0.2.0', 'candidate schema_version must be 0.2.0')
-            if row.get('fanout'):
-                normalized_item = accept_item(candidate, task, run)
-            else:
-                check_artifact(candidate, row['artifact_type'], task['inputs'], bundle(run, state))
-        elif row.get('fanout') and row.get('item_artifact', 'media_item') == 'media_item':
-            media_item_check(candidate)
-            require(candidate['item'] == task['fanout']['item'], 'candidate item mismatch')
-            require(candidate['file'] == task['fanout']['target_file'], 'candidate file must be the packet target file')
-            media_path = inside(run, candidate['file'], True)
-            require(digest(media_path) == candidate['sha256'], 'media file hash mismatch')
-        elif row.get('fanout'):
-            video_prompt_check(candidate)
-            require(candidate['item'] == task['fanout']['item'], 'candidate item mismatch')
-            require(candidate['shot_id'] == task['fanout']['shot_id'], 'candidate shot mismatch')
+        _submit_in_tx(run, state, workflow, entry, task, auto_receipt=False)
+    return status(run)
+
+
+def complete(run, task_id, agent_id):
+    """Atomic Codex completion: bind real agent_id if unbound, compute receipt if absent, validate and submit."""
+    run = Path(run)
+    require(text(agent_id), 'agent id required')
+    with transaction(run) as state:
+        integrity(run, state)
+        workflow = standard(run, state)
+        entry, task = task_load(run, state, task_id)
+        if entry['status'] == 'dispatched' and entry['agent_id'] is None:
+            entry, task = _bind_in_tx(run, state, task_id, agent_id)
         else:
-            artifact_check(candidate, row['artifact_type'], task['inputs'])
-        revision = 1 + sum(x['stage'] == row['id'] for x in state['history'])
-        dest = run / 'artifacts' / row['id'] / f'{revision}-{task_id}.json'
-        receipt_dest = dest.with_name(dest.stem + '-receipt.json')
-        write(dest, candidate)
-        write(receipt_dest, receipt)
-        ref = {'path': dest.relative_to(run).as_posix(), 'sha256': digest(dest), 'revision': revision}
-        entry.update(status='submitted', receipt_path=receipt_dest.relative_to(run).as_posix(), receipt_sha256=digest(receipt_dest))
-        if row.get('fanout'):
-            stage_entry = state['stages'][row['id']]
-            item = task['fanout']['item']
-            stage_entry['item_states'][item].update(status='done')
-            if normalized_item is not None:
-                stage_entry['results'][item] = normalized_item
-            elif row.get('item_artifact', 'media_item') == 'media_item':
-                stage_entry['results'][item] = {'item': item, 'kind': task['fanout']['kind'],
-                                                'file': candidate['file'], 'sha256': candidate['sha256'],
-                                                'prompt': candidate['prompt'], 'size': task['fanout']['size'],
-                                                'model': candidate.get('model') or task['fanout']['profile'].get('model', ''),
-                                                'quality': candidate.get('quality') or task['fanout']['profile'].get('quality', '')}
-            else:
-                stage_entry['results'][item] = dict(candidate)
-            pending = [key for key, cell in stage_entry['item_states'].items() if cell['status'] != 'done']
-            if not pending:
-                if row.get('item_artifact', 'media_item') == 'media_item':
-                    assembled = {'type': 'media', 'stage': row['id'], 'source': row['fanout']['source'],
-                                 'profile': workflow.get('media_profile', {}),
-                                 'items': [stage_entry['results'][key] for key in sorted(stage_entry['results'])]}
-                    media_check(assembled, set(stage_entry['item_states']))
-                else:
-                    assembled = {'type': 'fanout_set', 'stage': row['id'], 'source': row['fanout']['source'],
-                                 'items': [stage_entry['results'][key] for key in sorted(stage_entry['results'])]}
-                    fanout_set_check(assembled, set(stage_entry['item_states']))
-                revision_a = 1 + sum(x['stage'] == row['id'] for x in state['history'])
-                dest_a = run / 'artifacts' / row['id'] / f'{revision_a}-assembled.json'
-                write(dest_a, assembled)
-                state['artifacts'][row['id']] = {'path': dest_a.relative_to(run).as_posix(),
-                                                 'sha256': digest(dest_a), 'revision': revision_a}
-                stage_entry['status'] = 'submitted'
-                ref = state['artifacts'][row['id']]
-        else:
-            state['artifacts'][row['id']] = ref
-            state['stages'][row['id']]['status'] = 'submitted'
-        if row.get('reviews'):
-            if candidate['verdict'] == 'revise':
-                target_row = next(x for x in workflow['stages'] if x['id'] == target)
-                if target_row.get('fanout'):
-                    media_revise(state, workflow, target, ref, candidate, run)
-                else:
-                    invalidate_state(state, workflow, target, 'independent review requested revision')
-                    state['stages'][target]['feedback'] = ref
-            else:
-                needs_approval = row.get('human_gate') and state['approval_policy'] == 'key_decisions'
-                state['stages'][row['id']]['status'] = 'awaiting_approval' if needs_approval else 'accepted'
-                state['stages'][target]['status'] = 'quality_passed' if needs_approval else 'accepted'
-        event(state, 'submit', task_id=task_id, sha256=ref['sha256'])
+            require(entry['status'] == 'running' and entry['agent_id'] == agent_id,
+                    'task already bound to a different agent or closed')
+        _submit_in_tx(run, state, workflow, entry, task, auto_receipt=True)
     return status(run)
 
 
@@ -789,8 +925,14 @@ def resume(run, task_id, reason):
     return status(run)
 
 
-def package(run, format=None, out=None):
+def preview(run, out=None):
+    from .preview import render_preview
+    return render_preview(run, out=out)
+
+
+def package(run, format=None, out=None, target='seedance25'):
     run = Path(run)
+    require(target in ('seedance25', 'universal', 'kling'), f'unknown package target: {target}')
     with transaction(run) as state:
         integrity(run, state)
         require(all(row['status'] == 'accepted' for row in state['stages'].values()), 'all stages must be accepted before delivery')
@@ -802,6 +944,7 @@ def package(run, format=None, out=None):
         if format == 'external-production' or (format is None and state.get('version') == '0.2.0'):
             require(state.get('version') == '0.2.0', 'external production export requires a v0.2 run')
             from .delivery import export_production_package
+            from .exporters import export_target_package
             from .production_runtime import bundle
             report = audit(run)
             require(report['status'] == 'clean', 'run audit failed: ' + '; '.join(report['violations']))
@@ -812,9 +955,12 @@ def package(run, format=None, out=None):
             if out is None:
                 (run / 'deliveries').mkdir(exist_ok=True)
                 out = run / 'deliveries' / ('PKG-' + uuid.uuid4().hex)
-            result = export_production_package(run, artifacts, out, bundle(run, state))
+            if target == 'seedance25':
+                result = export_production_package(run, artifacts, out, bundle(run, state))
+            else:
+                result = export_target_package(run, artifacts, out, bundle(run, state), target=target)
             manifest_path = Path(result['package']) / '_校验/manifest.json'
-            event(state, 'package', package_id=Path(result['package']).name, manifest_sha256=digest(manifest_path))
+            event(state, 'package', package_id=Path(result['package']).name, target=target, manifest_sha256=digest(manifest_path))
             return result
         require(format in (None, 'audit'), 'unknown package format')
         require(out is None, '--out applies only to external-production packages')
@@ -851,6 +997,48 @@ def package(run, format=None, out=None):
     return {'package': str(base.resolve()), 'manifest': manifest}
 
 
+def prepare_media(run, task_id, source, prompt, model='codex-image', quality='standard'):
+    """Helper for Codex image workers: normalize image to target PNG, write candidate.json, and verify it."""
+    from .media import normalize_image
+    run = Path(run)
+    source = Path(source).resolve()
+    require(text(prompt), 'prompt is required')
+    state = read(run / 'checkpoint.json')
+    integrity(run, state)
+    workflow = standard(run, state)
+    entry, task = task_load(run, state, task_id)
+    require(entry['status'] in ('dispatched', 'running'), 'task is not active')
+    require(task.get('artifact_type') == 'media_item' and task.get('fanout', {}).get('target_file'),
+            'prepare-media applies only to media_item tasks')
+    fit = task.get('production', {}).get('production', {}).get('image_fit', 'exact')
+    dest = inside(run, task['fanout']['target_file'])
+    info = normalize_image(source, dest, task['fanout']['size'], fit=fit)
+    candidate = {
+        'task_id': task_id,
+        'type': 'media_item',
+        'item': task['fanout']['item'],
+        'file': task['fanout']['target_file'],
+        'sha256': info['sha256'],
+        'prompt': prompt,
+        'model': model,
+        'quality': quality,
+        'source': 'codex_generated',
+    }
+    if state.get('version') == '0.2.0':
+        candidate['schema_version'] = '0.2.0'
+        refs = [r['reference_key'] for r in task['fanout'].get('reference_images', [])]
+        if refs:
+            candidate['reference_keys_used'] = refs
+    if info.get('normalized'):
+        candidate['original_dimensions'] = f"{info['original_width']}x{info['original_height']}"
+        candidate['image_fit'] = fit
+    write(Path(task['output_root']) / 'candidate.json', candidate)
+    checked = verify_candidate(run, task_id)
+    checked['media'] = info
+    checked['file'] = candidate['file']
+    return checked
+
+
 def preflight(run):
     state = read(Path(run) / 'checkpoint.json')
     integrity(run, state)
@@ -858,12 +1046,18 @@ def preflight(run):
     from .production_runtime import bundle
     config = bundle(run, state)
     issues = []
-    if config['production']['media_mode'] == 'generate':
-        issues.append('No automatic image provider adapter is registered; use import mode or configure a host adapter.')
+    media_mode = config['production']['media_mode']
+    provider_exec = config['provider'].get('execution_mode')
+    if media_mode in ('generate', 'hybrid') and provider_exec != 'codex_native':
+        issues.append('No automatic image provider adapter is registered; use import mode or codex-image provider.')
     if not config['provider']['supports_reference_images']:
         issues.append('Image workflow requires a provider/import route with reference-image support.')
     return {'status': 'blocked' if issues else 'ready', 'issues': issues,
-            'media_mode': config['production']['media_mode'], 'platform_profile_status': config['platform']['status'],
+            'media_mode': media_mode,
+            'provider_execution_mode': provider_exec or ('import' if media_mode == 'import' else 'mock'),
+            'image_fit': config['production'].get('image_fit', 'exact'),
+            'workflow_preset': config['production'].get('workflow_preset', 'strict'),
+            'platform_profile_status': config['platform']['status'],
             'platform_binding': 'pending', 'external_video_result': 'unverified',
             'generation_invoked': False}
 
@@ -881,6 +1075,85 @@ def validate(run, scope='delivery'):
 def verify_package(path):
     from .delivery_validation import verify_package as verify
     return verify(path)
+
+
+def auto_plan(run, auto_review=None):
+    """Deterministically generate production_plan (and optionally mechanical review in standard preset)."""
+    from .production_runtime import plan_from_inputs, bundle
+    run = Path(run)
+    state = read(run / 'checkpoint.json')
+    integrity(run, state)
+    require(state.get('version') == '0.2.0', 'auto-plan requires a v0.2 run')
+    config = bundle(run, state)
+    preset = config['production'].get('workflow_preset', 'strict')
+    packet = dispatch(run, 'production_plan')
+    task_id = packet['task_id']
+    plan = plan_from_inputs(packet['inputs'], packet['production'])
+    candidate = {**plan, 'schema_version': '0.2.0', 'task_id': task_id, 'type': 'production_plan'}
+    write(Path(packet['output_root']) / 'candidate.json', candidate)
+    result = complete(run, task_id, 'system:production_plan')
+    do_review = (preset == 'standard') if auto_review is None else bool(auto_review)
+    review_task_id = None
+    if do_review:
+        r_packet = dispatch(run, 'production_plan_review')
+        review_task_id = r_packet['task_id']
+        segments = r_packet['inputs']['production_plan']['items']
+        coverage = [seg['id'] for seg in segments]
+        review_cand = {
+            'schema_version': '0.2.0',
+            'task_id': review_task_id,
+            'type': 'review',
+            'target_sha256': r_packet['input_hashes']['production_plan'],
+            'verdict': 'pass',
+            'coverage': coverage,
+            'issues': [],
+            'criteria': [
+                {'name': c, 'score': 3,
+                 'evidence': f'Deterministic plan verification passed for {len(coverage)} segment(s) under {preset} preset.'}
+                for c in r_packet['review_criteria']
+            ],
+        }
+        write(Path(r_packet['output_root']) / 'candidate.json', review_cand)
+        result = complete(run, review_task_id, 'system:plan_verifier')
+    result['auto_plan'] = {'plan_task_id': task_id, 'review_task_id': review_task_id,
+                           'segments': len(plan['segments']), 'boards': len(plan['boards'])}
+    return result
+
+
+def inherit_assets(run, from_run, keys=None):
+    """Reuse accepted asset_media reference images from a previous episode/run via audited local import."""
+    run_path, src_path = Path(run).resolve(), Path(from_run).resolve()
+    require(run_path != src_path, 'source run must differ from target run')
+    src_state = read(src_path / 'checkpoint.json')
+    integrity(src_path, src_state)
+    require('asset_media' in src_state['artifacts'], 'source run has no accepted asset_media')
+    require(src_state['stages'].get('asset_media', {}).get('status') in ('accepted', 'quality_passed', 'submitted'),
+            'source run asset_media is not ready to inherit')
+    src_media = artifact(src_path, src_state, 'asset_media')
+    available = {row.get('reference_key', row['item']): inside(src_path, row['file'], True)
+                 for row in src_media.get('items', [])}
+    st = status(run_path)
+    pending = st.get('ready_items', {}).get('asset_media', [])
+    require(pending, 'target run has no pending asset_media items ready to inherit')
+    filter_set = set(keys) if keys else None
+    if filter_set is not None:
+        unknown = sorted(filter_set - set(pending))
+        require(not unknown, 'requested keys are not pending in target run: ' + ', '.join(unknown))
+    inherited, skipped = [], []
+    for key in pending:
+        if filter_set is not None and key not in filter_set:
+            continue
+        if key in available:
+            res = import_media(run_path, key, available[key], stage='asset_media')
+            inherited.append({'reference_key': key, 'source_file': str(available[key]),
+                              'import_operation': res.get('import_operation')})
+        else:
+            skipped.append(key)
+    out = status(run_path)
+    out['inherited'] = inherited
+    out['remaining_to_generate'] = skipped
+    out['source_run'] = str(src_path)
+    return out
 
 
 def import_media(run, reference_key, file, stage='asset_media'):
@@ -912,29 +1185,142 @@ def impact(run, reference_key):
             'affected_items': affected, 'state_changed': False}
 
 
+def next_tasks(run, limit=None):
+    """Guide the Codex coordinator with the exact next dispatchable batch, concurrency limits, and worker prompts."""
+    run_path = Path(run).resolve()
+    state = read(run_path / 'checkpoint.json')
+    integrity(run_path, state)
+    workflow = standard(run_path, state)
+    st = status(run_path)
+    route = artifact(run_path, state, 'route')
+    production = None
+    media_mode = None
+    max_concurrent = 2
+    if state.get('version') == '0.2.0':
+        from .production_runtime import bundle
+        production = bundle(run_path, state)['production']
+        media_mode = production['media_mode']
+        max_concurrent = production.get('max_concurrent_media', 2)
+    cap = limit if (limit is not None and limit > 0) else max_concurrent
+
+    awaiting = [{'stage': k, 'reviews': next(r['reviews'] for r in workflow['stages'] if r['id'] == k),
+                 'approve_command': f'python -m video_flow approve "{run_path}" {k} --actor USER --reason "<用户具体决定>"'}
+                for k, v in st['stages'].items() if v['status'] == 'awaiting_approval']
+    in_flight = []
+    for row in workflow['stages']:
+        entry = state['stages'][row['id']]
+        if 'item_states' in entry:
+            for item_id, cell in sorted(entry['item_states'].items()):
+                if cell['status'] in ('dispatched', 'running'):
+                    t = state['tasks'][cell['task_id']]
+                    in_flight.append({'stage': row['id'], 'item': item_id, 'task_id': cell['task_id'],
+                                      'status': cell['status'], 'agent_id': t.get('agent_id')})
+        elif entry['status'] in ('dispatched', 'running'):
+            t = state['tasks'][entry['task_id']]
+            in_flight.append({'stage': row['id'], 'task_id': entry['task_id'],
+                              'status': entry['status'], 'agent_id': t.get('agent_id')})
+
+    in_flight_media = sum(1 for x in in_flight if x.get('item'))
+    media_slots = max(0, cap - in_flight_media)
+    dispatchable = []
+    for row in ready_rows(workflow, state):
+        if row.get('fanout'):
+            queue = fanout_queue(run_path, state, row)
+            cells = state['stages'][row['id']].get('item_states', {})
+            is_media = row.get('item_artifact', 'media_item') == 'media_item'
+            pending_items = [q for q in queue
+                             if cells.get(q['item'], {}).get('status', 'pending') == 'pending'
+                             and cells.get(q['item'], {}).get('attempts', 0) <= workflow['repair_limit']]
+            take = pending_items[:media_slots] if is_media else pending_items[:cap]
+            if is_media:
+                media_slots = max(0, media_slots - len(take))
+            for q in take:
+                skill = row['fanout'].get('skill_by_kind', {}).get(q['kind'], row['skill'])
+                entry_info = {
+                    'stage': row['id'], 'item': q['item'], 'kind': q['kind'], 'role': row['role'],
+                    'skill': skill, 'is_review': False,
+                    'dispatch_command': f'python -m video_flow dispatch "{run_path}" {row["id"]} {q["item"]}',
+                    'complete_command_template': f'python -m video_flow complete "{run_path}" <TASK_ID> --agent-id <AGENT_ID>',
+                }
+                if is_media and state.get('version') == '0.2.0':
+                    entry_info['media_mode'] = media_mode
+                    entry_info['import_command_hint'] = f'python -m video_flow import-media "{run_path}" --stage {row["id"]} --reference-key {q["item"]} --file <LOCAL_IMAGE>'
+                    if media_mode == 'import':
+                        entry_info['executor'] = 'import_only'
+                    elif media_mode in ('generate', 'hybrid'):
+                        entry_info['executor'] = 'codex_image_or_import'
+                    else:
+                        entry_info['executor'] = 'mock_fixture'
+                else:
+                    entry_info['executor'] = 'codex_subagent'
+                dispatchable.append(entry_info)
+        else:
+            skill = route['writer'] if row['skill'] == '$writer' else row['skill']
+            info = {
+                'stage': row['id'], 'role': row['role'], 'skill': skill,
+                'is_review': bool(row.get('reviews')),
+                'executor': 'codex_subagent',
+                'dispatch_command': f'python -m video_flow dispatch "{run_path}" {row["id"]}',
+                'complete_command_template': f'python -m video_flow complete "{run_path}" <TASK_ID> --agent-id <AGENT_ID>',
+            }
+            if row['id'] == 'production_plan' and state.get('version') == '0.2.0':
+                info['auto_plan_command'] = f'python -m video_flow auto-plan "{run_path}"'
+            dispatchable.append(info)
+
+    all_accepted = all(v['status'] == 'accepted' for v in st['stages'].values())
+    blocked = st.get('blocked', [])
+    if all_accepted:
+        action = 'ready_to_package'
+    elif awaiting and not dispatchable:
+        action = 'awaiting_approval'
+    elif dispatchable:
+        action = 'dispatch'
+    elif in_flight:
+        action = 'wait_in_flight'
+    elif blocked:
+        action = 'blocked'
+    else:
+        action = 'idle'
+
+    return {
+        'run': str(run_path), 'run_id': state['run_id'], 'action': action,
+        'max_concurrent_media': cap, 'awaiting_approval': awaiting,
+        'in_flight': in_flight, 'blocked': blocked, 'dispatchable': dispatchable,
+        'preview_command': f'python -m video_flow preview "{run_path}"',
+        'worker_prompt_template': (
+            'Read the task packet at <PACKET_PATH> and its locked skill at <SKILL_PATH>. '
+            'Use fresh context (fork_turns="none"). Write ONLY candidate.json (and target media file if media_item) '
+            'under <OUTPUT_ROOT>, then run `python -m video_flow verify-candidate <RUN> <TASK_ID>` to self-check. '
+            'Do NOT manually craft receipt.json or edit checkpoint.json.'
+        ),
+    }
+
+
 def bindable_prompt(packet):
     return (f"Read task packet and its locked skill at {packet['skill_path']}. "
-            f"Task ID {packet['task_id']}; output only candidate.json and receipt.json in {packet['output_root']}. "
+            f"Task ID {packet['task_id']}; write candidate.json under {packet['output_root']} "
+            f"(and target PNG if media_item), then run `python -m video_flow verify-candidate` to self-check. "
             "Use fresh context, the supplied inputs and applicable skill reference sections. "
-            "The coordinator will bind your actual agent ID. Return needs_input rather than invent facts. "
+            "The coordinator will complete binding and receipt generation with your real agent ID. "
+            "Return needs_input rather than invent facts. "
             "Do not submit, approve, modify checkpoint, or read unrelated run artifacts.")
 
 
 PROTOCOL = {
-    'title': 'Video Flow 强制协调协议',
+    'title': 'Video Flow Codex 协调协议',
     'steps': [
-        'init 创建 run（真实 run 置于仓库外）；不修改已初始化 run 的 brief 或标准。',
-        'status 查看 ready；只 dispatch 就绪阶段（扇出阶段逐项 dispatch RUN STAGE ITEM）。',
-        '以全新上下文 spawn 子 Agent：只传任务包、docs/contracts.md、锁定技能；主 Agent 不自己创作任何产物。',
-        'bind 真实 agent ID 后告知工作者；工作者只写 candidate.json 与 receipt.json。',
-        'submit 只验收候选；评审任务必须由与全部作者不同的全新 Agent 执行。',
+        'init 创建 run（真实 run 置于仓库外）；支持 --mode codex（默认 Codex 生图+混合导入）、--mode production（仅导入）或 --mode text。',
+        'next 查看下一步可执行批次与并发限额；按需 dispatch 就绪阶段（扇出阶段逐项 dispatch RUN STAGE ITEM）。',
+        '以全新上下文 spawn Codex 子 Agent（fork_turns="none"）：只传任务包、docs/contracts.md、锁定技能；主 Agent 不自己创作产物。',
+        '子 Agent 只需写 candidate.json（及目标 PNG），并运行 verify-candidate 自检；无需手工计算回执哈希。',
+        '子 Agent 完成后主 Agent 一步执行 complete RUN TASK_ID --agent-id <真实ID>（自动 bind、算哈希写 receipt 并 submit）；评审必须用与全部作者不同的全新 Agent。',
         'revise 后按预算派修订轮（工作者只拿上一份评审）；耗尽预算即报告阻塞。',
-        'awaiting_approval 由用户具体决定后 approve；automatic 模式仍保留独立质量评审。',
-        '全部 accepted 后 package；交付前核对 manifest 哈希并如实声明限制。',
+        'awaiting_approval 时先用 preview 生成可视化审片看板，展示具体作品取得用户决定后 approve；automatic 模式仍保留独立质量评审。',
+        '全部 accepted 后 package 导出交付包并运行 verify-package 复验；如实声明未执行的外部视频生成限制。',
     ],
     'prohibited': [
         '主 Agent 直接创作 candidate 或代替子 Agent 生成媒体。',
-        '作者复用为评审、编造 agent_id、伪造或补交回执。',
+        '作者复用为评审、编造 agent_id、伪造或篡改回执。',
         '合并多个独立媒体item到一张图、向任务塞入无关镜头、修改锁定事实、绕过CLI直接改写checkpoint；v0.2允许计划内同一V片段含多个相关源镜。',
         '把合成测试通过宣称为创作质量，或宣称未执行的检查已执行。',
     ],

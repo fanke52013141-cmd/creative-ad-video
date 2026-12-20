@@ -12,11 +12,13 @@ def _init_options(args):
     mode = args['mode']
     config = args['production_config']
     media = args['media']
+    if mode == 'codex':
+        return True, config or str(engine.ROOT / 'config/production.codex.yaml')
     if mode == 'production':
         return True, config or str(engine.ROOT / 'config/production.example.yaml')
     if mode == 'legacy-media':
         if config:
-            raise FlowError('legacy-media mode cannot use --production-config; choose --mode production')
+            raise FlowError('legacy-media mode cannot use --production-config; choose --mode production or --mode codex')
         return True, None
     if mode == 'text' and (media or config):
         raise FlowError('text mode cannot use --media or --production-config')
@@ -31,12 +33,19 @@ def _entry_summary(run, state=None, *, legacy_media=False):
     if 'production.json' in state.get('standard_hashes', {}):
         bundle = read(production_path)
         production = bundle['production']
-        return {'mode': 'production', 'prompt_style': production.get('prompt_style', 'legacy'),
-                'media_mode': production['media_mode'],
-                'review_protocol': workflow.get('review_protocol', 'legacy'),
-                'frame_contract': production.get('frame_contract', 'legacy'),
-                'paid_generation_declared': production['budget']['paid_generation_authorized'],
-                'automatically_invokes_generation': False}
+        provider_exec = bundle['provider'].get('execution_mode')
+        is_codex = production['media_mode'] in ('generate', 'hybrid') and provider_exec == 'codex_native'
+        summary = {'mode': 'codex' if is_codex else 'production',
+                   'prompt_style': production.get('prompt_style', 'legacy'),
+                   'media_mode': production['media_mode'],
+                   'review_protocol': workflow.get('review_protocol', 'legacy'),
+                   'frame_contract': production.get('frame_contract', 'legacy'),
+                   'paid_generation_declared': production['budget']['paid_generation_authorized'],
+                   'automatically_invokes_generation': False}
+        if is_codex:
+            summary['image_fit'] = production.get('image_fit', 'exact')
+            summary['workflow_preset'] = production.get('workflow_preset', 'strict')
+        return summary
     if state.get('delivery_level') == 'preproduction_text_and_reference_media':
         legacy_media = True
     return {'mode': 'legacy-media' if legacy_media else 'text', 'media_mode': None,
@@ -46,19 +55,72 @@ def _entry_summary(run, state=None, *, legacy_media=False):
 def main():
     parser = argparse.ArgumentParser(prog='python -m video_flow')
     sub = parser.add_subparsers(dest='command', required=True)
+    drv = sub.add_parser('drive', help='single-entry state-machine driver for Codex')
+    drv.add_argument('run', nargs='?', default=None, help='optional run directory (defaults to active run)')
+    drv.add_argument('--new', action='store_true', help='explicitly start a new video project')
+    drv.add_argument('--use', default=None, help='switch active run pointer to an existing run directory')
+    drv.add_argument('--limit', type=int, default=None, help='override max concurrent dispatch batch size')
+    drv.add_argument('--no-auto-dispatch', action='store_true', help='inspect ready tasks without auto-dispatching')
+
+    ib = sub.add_parser('init-brief', help='create brief.json from flags, initialize run, and set active pointer')
+    ib.add_argument('run')
+    ib.add_argument('--title', required=True)
+    ib.add_argument('--goal', required=True, choices=['brand', 'conversion', 'art', 'entertainment', 'public', 'knowledge'])
+    ib.add_argument('--form', required=True, choices=['standalone', 'serial', 'documentary', 'display'])
+    ib.add_argument('--style', required=True)
+    ib.add_argument('--distribution', required=True, choices=['horizontal', 'vertical'])
+    ib.add_argument('--duration', required=True, type=float)
+    ib.add_argument('--episodes', type=int, default=1)
+    ib.add_argument('--constraint', action='append', dest='constraints', default=None, help='hard constraint (repeatable)')
+    ib.add_argument('--fact', action='append', dest='facts', default=None, help='verified fact as "claim::source" (repeatable)')
+    ib.add_argument('--story-file', default=None, help='optional raw story UTF-8 text file to import immediately')
+    ib.add_argument('--mode', choices=['codex', 'production', 'text'], default='codex')
+    ib.add_argument('--approval', choices=['key_decisions', 'automatic'], default='key_decisions')
+    ib.add_argument('--production-config', default=None)
+    ib.add_argument('--preset', choices=['strict', 'standard'], default=None)
+
     init = sub.add_parser('init')
     init.add_argument('run')
     init.add_argument('--brief', required=True)
     init.add_argument('--approval', choices=['key_decisions', 'automatic'], default='key_decisions')
-    init.add_argument('--mode', choices=['text', 'production', 'legacy-media'],
-                      help='select text, dynamic production, or explicit compatibility mode')
+    init.add_argument('--mode', choices=['text', 'production', 'codex', 'legacy-media'],
+                      help='select text, Codex hybrid production, import-only production, or compatibility mode')
     init.add_argument('--media', action='store_true', help='include reference-media fanout stages')
     init.add_argument('--production-config', default=None, help='opt in to v0.2 external production workflow')
+    init.add_argument('--preset', choices=['strict', 'standard'], default=None,
+                      help='workflow strictness preset (standard streamlines routine gates; strict enforces all gates)')
     for name in ('status', 'audit', 'preflight'):
         sub.add_parser(name).add_argument('run')
+    nxt = sub.add_parser('next')
+    nxt.add_argument('run')
+    nxt.add_argument('--limit', type=int, default=None, help='override max concurrent batch size')
+    verify_cand = sub.add_parser('verify-candidate')
+    verify_cand.add_argument('run')
+    verify_cand.add_argument('task_id')
+    comp = sub.add_parser('complete')
+    comp.add_argument('run')
+    comp.add_argument('task_id')
+    comp.add_argument('--agent-id', required=True, help='real Codex subagent ID')
+    prep = sub.add_parser('prepare-media')
+    prep.add_argument('run')
+    prep.add_argument('task_id')
+    prep.add_argument('--source', required=True, help='path to Codex-generated image')
+    prep.add_argument('--prompt', required=True, help='exact image prompt sent to generator')
+    prep.add_argument('--model', default='codex-image')
+    prep.add_argument('--quality', default='standard')
+    norm = sub.add_parser('normalize-image')
+    norm.add_argument('source')
+    norm.add_argument('--out', required=True)
+    norm.add_argument('--size', required=True, help='target WIDTHxHEIGHT, e.g. 1280x720')
+    norm.add_argument('--fit', choices=['exact', 'cover', 'contain'], default='cover')
+    prev = sub.add_parser('preview')
+    prev.add_argument('run')
+    prev.add_argument('--out', default=None, help='optional output HTML path (defaults to RUN/preview/review_board.html)')
     package = sub.add_parser('package')
     package.add_argument('run')
     package.add_argument('--format', choices=['audit', 'external-production'], default=None)
+    package.add_argument('--target', choices=['seedance25', 'universal', 'kling'], default='seedance25',
+                         help='delivery package target format (seedance25, universal, or kling)')
     package.add_argument('--out', default=None)
     check = sub.add_parser('validate')
     check.add_argument('run')
@@ -73,6 +135,13 @@ def main():
     raw.add_argument('run')
     raw.add_argument('--kind', choices=['story'], required=True)
     raw.add_argument('--file', required=True)
+    ap = sub.add_parser('auto-plan')
+    ap.add_argument('run')
+    ap.add_argument('--no-auto-review', action='store_true', help='generate plan only; leave production_plan_review to a Codex reviewer')
+    inh = sub.add_parser('inherit-assets')
+    inh.add_argument('run')
+    inh.add_argument('--from-run', required=True, help='previous episode/run directory to inherit accepted asset_media from')
+    inh.add_argument('--keys', default=None, help='comma-separated reference_keys to inherit (default: all matching pending keys)')
     impact = sub.add_parser('impact')
     impact.add_argument('run')
     impact.add_argument('--reference-key', required=True)
@@ -119,21 +188,49 @@ def main():
             engine.graph_check(legacy)
             engine.graph_check(production)
             engine.graph_check(materialize_workflow(workflow, True, dynamic=True))
-            names = {x['skill'] for x in production['stages']} - {'$writer'} | {'script-ad', 'script-shortfilm'}
+            routes = engine.load_yaml(engine.ROOT / 'config/routes.yaml')
+            names = {x['skill'] for x in production['stages']} - {'$writer'} | {r['writer'] for r in routes['rules'] if r.get('supported') and r.get('writer')}
             for row in legacy['stages'] + production['stages']:
                 names.update(row.get('fanout', {}).get('skill_by_kind', {}).values())
-            missing = [x for x in sorted(names) if not (engine.ROOT / '.agents/skills' / x / 'SKILL.md').is_file()]
+            missing = [x for x in sorted(names) if not (engine.skill_dir(engine.ROOT, x) / 'SKILL.md').is_file()]
             if missing:
                 raise FlowError('missing skills: ' + ', '.join(missing))
-            result = {'status': 'ok', 'stages': len(legacy['stages']), 'production_stages': len(production['stages']), 'skills': {x: tree_digest(engine.ROOT / '.agents/skills' / x) for x in sorted(names)},
-                      'subagent_execution': 'requires Codex coordinator tools; not spawned by this CLI', 'enforcement': 'acceptance'}
+            result = {'status': 'ok', 'stages': len(legacy['stages']), 'production_stages': len(production['stages']), 'skills': {x: tree_digest(engine.skill_dir(engine.ROOT, x)) for x in sorted(names)},
+                      'subagent_execution': 'Codex coordinator tools (spawn_agent + complete); not spawned directly by CLI', 'enforcement': 'acceptance'}
+        elif command == 'drive':
+            from .driver import drive as run_drive
+            result = run_drive(args['run'], new=args['new'], use=args['use'],
+                               limit=args['limit'], auto_dispatch=not args['no_auto_dispatch'])
+        elif command == 'init-brief':
+            from .driver import init_brief as run_init_brief
+            result = run_init_brief(
+                args['run'], title=args['title'], goal=args['goal'], form=args['form'],
+                style=args['style'], distribution=args['distribution'], duration=args['duration'],
+                episodes=args['episodes'], constraints=args['constraints'], facts=args['facts'],
+                story_file=args['story_file'], mode=args['mode'], approval=args['approval'],
+                production_config=args['production_config'], preset=args['preset'],
+            )
+            result['entry'] = _entry_summary(args['run'])
         elif command == 'init':
             media, config = _init_options(args)
-            result = engine.initialize(args['run'], read(Path(args['brief'])), args['approval'], media=media, production_config=config)
+            result = engine.initialize(args['run'], read(Path(args['brief'])), args['approval'],
+                                       media=media, production_config=config, preset=args['preset'])
             result['entry'] = _entry_summary(args['run'], legacy_media=media and config is None)
+        elif command == 'next':
+            result = engine.next_tasks(**args)
+        elif command == 'auto-plan':
+            result = engine.auto_plan(args['run'], auto_review=False if args['no_auto_review'] else None)
+            result['entry'] = _entry_summary(args['run'])
+        elif command == 'inherit-assets':
+            keys = [k.strip() for k in args['keys'].split(',') if k.strip()] if args['keys'] else None
+            result = engine.inherit_assets(args['run'], args['from_run'], keys=keys)
+            result['entry'] = _entry_summary(args['run'])
+        elif command == 'normalize-image':
+            from .media import normalize_image
+            result = normalize_image(args['source'], args['out'], args['size'], fit=args['fit'])
         else:
             result = getattr(engine, command.replace('-', '_'))(**args)
-            if command == 'status':
+            if command in ('status', 'complete', 'submit'):
                 result['entry'] = _entry_summary(args['run'])
         if result.get('status') in ('blocked', 'violations') or result.get('passed') is False:
             print(json.dumps(result, ensure_ascii=False, indent=2), file=sys.stderr)

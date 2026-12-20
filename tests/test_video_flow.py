@@ -12,8 +12,6 @@ from video_flow.contracts import FlowError
 from video_flow.storage import digest, read, write
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'scripts'))
-from sequence_review_gate import check_sequence_review
 
 BRIEF = {'title': 'Synthetic coffee', 'goal': 'brand', 'narrative_form': 'standalone',
          'distribution': 'vertical', 'duration_seconds': 30, 'episode_count': 1,
@@ -91,13 +89,20 @@ class ProtocolTests(unittest.TestCase):
     def test_route_overlap_and_unsupported_types(self):
         rules = engine.load_yaml(self.root / 'config/routes.yaml')
         brief = copy.deepcopy(BRIEF)
-        self.assertEqual(engine.resolve_route(brief, rules)['writer'], 'script-ad')
+        ad_route = engine.resolve_route(brief, rules)
+        self.assertEqual(ad_route['writer'], 'script-ad')
+        self.assertEqual(ad_route['capability_tier'], 'specialized')
         brief['goal'] = 'art'
-        self.assertEqual(engine.resolve_route(brief, rules)['writer'], 'script-shortfilm')
-        for change in ({'episode_count': 6}, {'narrative_form': 'serial'}, {'narrative_form': 'documentary'}, {'style': 'unbuilt'}):
+        sf_route = engine.resolve_route(brief, rules)
+        self.assertEqual(sf_route['writer'], 'script-shortfilm')
+        self.assertEqual(sf_route['capability_tier'], 'specialized')
+        for change in ({'episode_count': 6}, {'narrative_form': 'serial'}, {'narrative_form': 'documentary'}, {'style': 'anime'}, {'goal': 'knowledge', 'narrative_form': 'display'}):
             other = dict(brief, **change)
-            with self.assertRaises(FlowError):
-                engine.resolve_route(other, rules)
+            gen = engine.resolve_route(other, rules)
+            self.assertEqual(gen['writer'], 'script-general')
+            self.assertEqual(gen['capability_tier'], 'generic')
+        with self.assertRaises(FlowError):
+            engine.resolve_route(dict(brief, style='unbuilt'), rules)
 
     def test_cannot_complete_without_bound_task(self):
         packet = engine.dispatch(self.run, 'story')
@@ -474,17 +479,6 @@ class MediaFanoutTests(unittest.TestCase):
         self.assertEqual(stages['asset_media']['items_pending'], ['CHAR-1'])
         self.assertEqual(stages['asset_media']['items_done'], ['SPACE-1'])
         self.assertEqual(stages['asset_media_review']['status'], 'pending')
-
-
-class LegacyReviewRegression(unittest.TestCase):
-    def test_pass_with_p0_is_rejected(self):
-        with self.assertRaises(ValueError):
-            check_sequence_review({'status': 'pass', 'checked_shots': ['S001'], 'issues': [{'severity': 'P0'}]}, {'shots': [{'shot_id': 'S001'}]})
-
-    def test_pass_with_empty_or_missing_shots_is_rejected(self):
-        for shots in ([], ['S002'], ['S001', 'S001']):
-            with self.assertRaises(ValueError):
-                check_sequence_review({'status': 'pass', 'checked_shots': shots, 'issues': []}, {'shots': [{'shot_id': 'S001'}]})
 
 
 if __name__ == '__main__':

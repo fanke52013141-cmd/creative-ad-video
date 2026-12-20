@@ -1,6 +1,7 @@
 # Runtime state
 checkpoint.json
 production_status.csv
+.video_flow_active_run
 
 # Local daily creative runs
 # 注意：这里只对"尚未跟踪"的 local_runs 生效。若 local_runs/ 曾被 git add 提交，

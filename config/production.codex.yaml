@@ -1,0 +1,21 @@
+schema_version: '0.2.0'
+profile_id: codex-production-dynamic
+media_mode: hybrid
+image_fit: cover
+workflow_preset: standard
+selected_mode: reference
+prompt_style: dynamic
+frame_contract: scoped_v1
+platform_profile: platforms/seedance25-user-supplied.yaml
+provider_profile: providers/codex-image.yaml
+board_max_panels: 1
+target_segment_duration_ms: 30000
+max_concurrent_media: 2
+repair_limit: 2
+delivery:
+  text_encoding: utf-8-sig
+  directory_name: '{title}_制作包_r{revision:03d}'
+budget:
+  paid_generation_authorized: false
+  max_total_cost: null
+  currency: USD

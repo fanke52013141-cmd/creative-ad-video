@@ -6,15 +6,17 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PREFIXES = ("scripts/", "schemas/", "docs/", ".agents/", "skills/", "config/", "checks/", "bad_cases/", "inputs/", "examples/")
+PREFIXES = ("scripts/", "docs/", ".agents/", "skills/", "video_flow/", "config/", "adapters/", "bad_cases/", "examples/")
 
 
 def main() -> None:
     documents = [
-        ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "PIPELINE_FLOW.md",
-        *(ROOT / "docs").rglob("*.md"), *(ROOT / "checks").rglob("*.md"),
+        ROOT / "README.md", ROOT / "AGENTS.md",
+        *(ROOT / "docs").rglob("*.md"), *(ROOT / "adapters").rglob("*.md"),
         *(ROOT / ".agents" / "skills").rglob("SKILL.md"),
+        *(ROOT / "video_flow" / "skills").rglob("SKILL.md"),
     ]
+    documents = [p for p in documents if p.is_file()]
     missing = []
     for document in documents:
         for value in re.findall(r"`([^`]+)`", document.read_text(encoding="utf-8-sig")):

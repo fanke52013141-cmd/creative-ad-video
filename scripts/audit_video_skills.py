@@ -16,7 +16,9 @@ def main():
     results = []
     errors = []
     for name in DEEP:
-        base = ROOT / '.agents/skills' / name
+        base = ROOT / 'video_flow/skills' / name
+        if not (base / 'SKILL.md').is_file():
+            base = ROOT / '.agents/skills' / name
         entry = base / 'SKILL.md'
         if not entry.is_file():
             errors.append('missing ' + name)

@@ -36,7 +36,7 @@ def production_config_check(config):
         require(field is None or (field in {'title', 'revision'} and not conversion
                 and (not spec or (field == 'revision' and re.fullmatch(r'0?[1-9]?[0-9]?d', spec)))),
                 'production_config.delivery.directory_name: only title/revision fields and integer revision format supported')
-    if config['media_mode'] == 'generate' and config['budget']['paid_generation_authorized']:
+    if config['media_mode'] in ('generate', 'hybrid') and config['budget']['paid_generation_authorized']:
         require(config['budget']['max_total_cost'] is not None,
                 'production_config.budget.max_total_cost: authorized paid generation needs a finite budget')
     return config
@@ -98,7 +98,7 @@ def load_production_bundle(path):
         require(mode['max_images'] > 0 and
                 mode.get('max_continuous_take_duration_ms', 0) >= mode['max_duration_ms'],
                 'dynamic profile needs image slots and a continuous-take limit')
-    if production['media_mode'] == 'generate':
+    if production['media_mode'] in ('generate', 'hybrid'):
         require(not provider['test_only'], 'provider_profile.test_only: test provider cannot generate production images')
     if production['media_mode'] != 'mock':
         require(platform['status'] != 'test_only', 'platform_profile.status: test profile requires mock media mode')

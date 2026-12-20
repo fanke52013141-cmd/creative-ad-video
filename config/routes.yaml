@@ -1,23 +1,33 @@
-version: '0.1.0'
-supported_styles: [realism]
+version: '0.2.0'
+specialized_styles: [realism]
+supported_styles:
+  - realism
+  - anime
+  - 3d
+  - illustration
+  - ink_wash
+  - stylized
+  - cyberpunk
+  - claymation
+  - documentary
 rules:
-  - id: episodic
-    when: {episode_count_min: 2}
-    supported: false
-    reason: 连载路线尚未完成开发与评估
-  - id: serial
-    when: {narrative_form: serial}
-    supported: false
-    reason: 连载路线尚未完成开发与评估
-  - id: documentary
-    when: {narrative_form: documentary}
-    supported: false
-    reason: 纪录片路线尚未完成开发与评估
   - id: advertising
-    when: {goal_in: [brand, conversion]}
+    when: {narrative_form: standalone, episode_count: 1, goal_in: [brand, conversion], style: realism}
     writer: script-ad
+    capability_tier: specialized
     supported: true
   - id: shortfilm
-    when: {narrative_form: standalone, goal_in: [entertainment, art, public]}
+    when: {narrative_form: standalone, episode_count: 1, goal_in: [entertainment, art, public], style: realism}
     writer: script-shortfilm
+    capability_tier: specialized
+    supported: true
+  - id: general_advertising
+    when: {goal_in: [brand, conversion]}
+    writer: script-ad
+    capability_tier: generic
+    supported: true
+  - id: general_video
+    when: {goal_in: [art, entertainment, public, knowledge], narrative_form_in: [standalone, serial, documentary, display]}
+    writer: script-general
+    capability_tier: generic
     supported: true

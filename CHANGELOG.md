@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-20 - v0.3.0 Codex 通用视频 Agent Flow 与防漂移强驱动改造
+
+### Added
+- [driver] 新增状态机单步强驱动模块 `video_flow/driver.py` 与 `python -m video_flow drive`（支持 `--new`、`--use`、`--no-auto-dispatch`、`--limit`）：反转控制权，由程序自动维护 `.video_flow_active_run` 活跃指针、自动派发就绪批次、在 `standard` 档位自动穿透执行 `auto-plan`、在 `awaiting_approval` 自动渲染可视化审片看板并下发 `STOP_FOR_USER_APPROVAL` 硬刹车，同时在最新上下文实时注入 `directive`、`forbidden_now` 与现成 `spawn_args.prompt`。
+- [driver] 新增 `workspace_hygiene_check` 防越轨探测：每次 `drive` 前扫描仓库根目录，若检测到主 Agent 绕过状态机写入的未登记 `story.md`、`storyboard.md`、`*.png`、`outputs/` 或 `checkpoint.json`，立刻返回 `PROTOCOL_VIOLATION` 硬阻断。
+- [driver] 新增零阻力建单命令 `python -m video_flow init-brief`：支持命令行参数直建 `brief.json`、原子初始化 `--mode codex`（可选 `--story-file` 同步导入原稿）并锁定活跃 run。
+- [templates] 新增刚性填空模板生成器 `video_flow/templates.py`：每次派单自动在 `tasks/<TASK_ID>.template.json` 生成精确骨架（预填 `frame_rule_scope`、`assets` 全部绑定 ID/状态、`edit_sound` 逐镜项、`video_prompts` 精确 `references`/`timeline`、所有评审的 `target_sha256`/`coverage`/`criteria` 与媒体评审带真实 `media_sha256` 的 `observations` 骨架，占位词 `"待补"` 未替换将被自检严格拒收）。
+- [codex-media] 新增 `--mode codex`（`config/production.codex.yaml` + `config/providers/codex-image.yaml`）：打通 `codex_native` 原生生图与 `import-media` 本地导入混合模式（`hybrid`）；新增 `video_flow/media.py` 的 `normalize_image`（`image_fit: cover|contain` 无损居中裁切/填充）、`prepare-media` / `normalize-image` 命令，并在 `board_media` 任务包透传关联资产图的绝对路径列表 `reference_images`。
+- [cli] 新增低摩擦编排命令 `verify-candidate`（子 Agent 自检）、`complete --agent-id`（原子绑定 + 自动算哈希写 `receipt.json` + 提交验收）、`next`（控并发批次指引）、`auto-plan`（确定性分段规划与机械核验）、`inherit-assets`（连载续集一键复用上集已审资产图）。
+- [routes] 放宽 `config/routes.yaml` 并新增通用编剧技能 `video_flow/skills/script-general/SKILL.md`：在保留 `script-ad` / `script-shortfilm` 写实专业包基础上，支持 `anime` / `3d` / `illustration` / `ink_wash` / `stylized` / `cyberpunk` / `claymation` / `documentary` 风格及连载单集、知识科普、产品展示与纪实短片（诚实标注 `capability_tier: specialized | generic`）。
+- [preview & export] 新增可视化 HTML 审片看板 `video_flow/preview.py`（`python -m video_flow preview RUN`）与多目标资产包导出器 `video_flow/exporters.py`（`package --target seedance25 | universal | kling`、`config/platforms/universal.yaml`），通用/可灵包内嵌便携式 `00_审片看板.html`。
+- [tests] 新增 `tests/test_codex_flow_optimizations.py` 与 `tests/test_driver_discipline.py`，全仓 160 项测试全部通过。
+
+### Changed
+- [governance] 重写 `AGENTS.md` 为 24 行硬门禁执行锁，同步收束 `.agents/skills/run-video-flow/SKILL.md`、`adapters/codex.md`、`README.md`、`docs/repository_policy.md` 与 `.github/workflows/validate.yml`。
+- [skills] 将 16 个内部专业角色 Skill 从 `.agents/skills/` 迁入 `video_flow/skills/`，顶层 `.agents/skills/` 仅保留 `run-video-flow` 与 `skill-building-expert`，避免干扰 Codex 路由；`engine.skill_dir()` 保留 `.agents/skills/` 回退兼容测试夹具。
+
+### Removed
+- [legacy] 删除 12 个旧版 V8 广告 Skill（`advertising-*`、`run-ad-pipeline`、`plan-ad-assets` 等）、`config/pipeline.yaml`、旧 V8 流水线脚本、旧版文档（`docs/legacy-*`、`PIPELINE_FLOW.md`、`adapters/deepseek-harness.md` 等）、`examples/minimal_run`、`schemas/`、`checks/`、`inputs/` 与旧版回归测试 `tests/test_pipeline_hardening.py`。
+
+### Compatibility
+- 原 `--mode production`（仅导入 + `strict` 全审）、`--mode text`、`--mode legacy-media` 与既有的 `bind`/`submit`/`verify-package` 契约保持 100% 向后兼容。
+
 ## 2026-10-25 - v0.2 导入与返修验收补齐
 
 状态：离线核心已验证，完整制作验收待完成。发布备注与未完成清单见[更新状态说明](docs/v02-release-status.md)。

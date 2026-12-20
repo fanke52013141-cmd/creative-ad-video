@@ -95,7 +95,7 @@ manifest与可重算的validation_report不进入payload哈希集合，避免自
 
 宿主职责见[宿主接口契约](../adapters/host-contract.md)。人工提供已有图片可以通过明确的导入路径进入媒体处理，但必须保留来源、文件hash与独立审查。当前没有专用导入执行者时，不能伪造一个真实agent_id来绕过bind。后续import actor契约应与真正的worker身份分别登记，不能把字符串标签当成认证证明。
 
-DeepSeek接入状态见[DeepSeek Harness适配说明](../adapters/deepseek-harness.md)。文档描述能力映射与待执行验收，不代表已在该宿主完成试跑。工具名称由实际环境发现，不从其他平台推断。
+Codex 协调方式见[Codex 协调适配指南](../adapters/codex.md)。使用 `--mode codex` 时启用 `codex_native` 生图与本地混合导入（`hybrid`），并支持通过 `prepare-media` 自动画幅归一化与 `complete` 一步收口；纯离线仅导入流程继续使用 `--mode production`。
 
 ### 首帧契约 scoped_v1（新动态项目）
 
@@ -126,4 +126,4 @@ DeepSeek接入状态见[DeepSeek Harness适配说明](../adapters/deepseek-harne
 
 每个接点记录出镜和进镜的可见动作、切换触发条件、方法；J/L 独立列声音方向及声音线索。分镜仍是一张独立干净首帧，不把人为遮罩或模糊拼进正式首帧。制作计划根据真正的 V 边界生成路由；叠化、淡变、滚转接切、倒影接切和 J/L 声桥走后期，必要时分段。同 V 内生成的切点由程序写到前一镜一次，后一镜加同镜入点。跨 V 的工人只接到自己那端的开场/收尾动作，不接到另一段的画面与转场命令，跨段剪辑指令（两端本地时码、衔接、声音、补时处理）进入交付包顶层 `剪辑交接.txt`。每个 V 继续只交一份平台提示词。
 
-独立包复算路由，核对提示词中的前后动作和正式切点、剪辑交接文本；只验证结构和交付一致性，不证明实际成片对齐、遮挡完整、音频自然或包签名真实性。未启用协议的已锁定运行行为不变。完整制作决策参见[镜头接点决策卡](../.agents/skills/storyboard-direction/references/镜头接点决策卡.md)。
+独立包复算路由，核对提示词中的前后动作和正式切点、剪辑交接文本；只验证结构和交付一致性，不证明实际成片对齐、遮挡完整、音频自然或包签名真实性。未启用协议的已锁定运行行为不变。完整制作决策参见[镜头接点决策卡](../video_flow/skills/storyboard-direction/references/镜头接点决策卡.md)。

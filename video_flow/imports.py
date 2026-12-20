@@ -21,12 +21,22 @@ def import_media(run, reference_key, file, stage='asset_media'):
     destination = inside(run, packet['fanout']['target_file'])
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        with source.open('rb') as src, destination.open('xb') as dst:
-            shutil.copyfileobj(src, dst)
+        fit = packet.get('production', {}).get('production', {}).get('image_fit', 'exact')
+        meta = {}
+        if fit != 'exact':
+            from .media import normalize_image
+            require(not destination.exists(), 'target media file already exists')
+            info = normalize_image(source, destination, packet['fanout']['size'], fit=fit)
+            if info.get('normalized'):
+                meta['original_dimensions'] = f"{info['original_width']}x{info['original_height']}"
+                meta['image_fit'] = fit
+        else:
+            with source.open('rb') as src, destination.open('xb') as dst:
+                shutil.copyfileobj(src, dst)
         candidate = {'schema_version': '0.2.0', 'task_id': task_id, 'type': 'media_item', 'item': reference_key,
                      'file': packet['fanout']['target_file'], 'sha256': digest(destination),
                      'prompt': 'User supplied local image import; visual fidelity requires independent review.',
-                     'source': 'imported', 'original_filename': source.name}
+                     'source': 'imported', 'original_filename': source.name, **meta}
         base = Path(packet['output_root'])
         write(base / 'candidate.json', candidate)
         write(base / 'receipt.json', {'task_id': task_id, 'agent_id': actor, 'skill_sha256': packet['skill_sha256'],

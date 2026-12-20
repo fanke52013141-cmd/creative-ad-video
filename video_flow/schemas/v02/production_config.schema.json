@@ -6,7 +6,9 @@
   "properties": {
     "schema_version": {"const": "0.2.0"},
     "profile_id": {"type": "string", "minLength": 1},
-    "media_mode": {"enum": ["import", "generate", "mock"]},
+    "media_mode": {"enum": ["import", "generate", "hybrid", "mock"]},
+    "image_fit": {"enum": ["exact", "cover", "contain"]},
+    "workflow_preset": {"enum": ["strict", "standard"]},
     "selected_mode": {"type": "string", "minLength": 1},
     "target_segment_duration_ms": {"type": "integer", "minimum": 1},
     "frame_contract": {"const": "scoped_v1"},

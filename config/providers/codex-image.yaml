@@ -1,0 +1,8 @@
+schema_version: '0.2.0'
+profile_id: codex-native-image
+status: user_supplied
+execution_mode: codex_native
+supports_reference_images: true
+formats: [png]
+credential_env: null
+test_only: false

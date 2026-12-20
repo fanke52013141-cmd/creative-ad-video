@@ -8,7 +8,7 @@ from .storage import read, inside, digest
 from .frame_scope import scoped, frame_rules, binding_view
 
 
-def materialize_workflow(workflow, production=False, *, dynamic=False):
+def materialize_workflow(workflow, production=False, *, dynamic=False, preset='strict'):
     result = deepcopy(workflow)
     rows = []
     for row in result['stages']:
@@ -20,11 +20,14 @@ def materialize_workflow(workflow, production=False, *, dynamic=False):
         extra = row.pop('dynamic_criteria', [])
         if production and dynamic and extra:
             row['criteria'] = [*row['criteria'], *extra]
+        if production and preset == 'standard' and row['id'] in ('style_review', 'video_prompts_review'):
+            row['human_gate'] = False
         rows.append(row)
     result['stages'] = rows
     if production:
         result['version'] = '0.2.0'
         result['delivery_level'] = 'external_production_package'
+        result['workflow_preset'] = preset
     return result
 
 
