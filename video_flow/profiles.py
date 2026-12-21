@@ -28,6 +28,11 @@ def validate_schema(name, value):
 
 def production_config_check(config):
     validate_schema('production_config', config)
+    if 'segment_layout' in config:
+        require(config.get('prompt_style') == 'dynamic' and config['board_max_panels'] == 1,
+                'quad_v1 needs dynamic independent opening frames')
+        require(config.get('target_segment_duration_ms', 30000) <= 30000,
+                'quad_v1 request target cannot exceed 30 seconds')
     require('delivery_evidence_protocol' not in config or config.get('prompt_style') == 'dynamic',
             'delivery_evidence_protocol requires dynamic prompts')
     cost = config['budget']['max_total_cost']

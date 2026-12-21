@@ -192,6 +192,15 @@ def verify_target_package(path):
                 and all(row.get(k) == rec.get(k) for k in ('sha256', 'format', 'duration_ms')), 'target voice metadata mismatch')
 
     segments = _index(_rows(manifest.get('segments'), 'segments', nonempty=True), 'video_id', 'segments')
+    if 'segment_layout' in manifest:
+        from . import quad
+        require(manifest['segment_layout'] == quad.LAYOUT and manifest.get('source_prompt_style') == 'dynamic',
+                'unexpected segment layout')
+        quad.check_shots(shots.values())
+        for sid, shot in shots.items():
+            require(all(shot.get(k) == shot_authored[sid].get(k) for k in quad.FIELDS),
+                    f'target quad fields differ from storyboard: {sid}')
+        pairs = {(e['from_shot_id'], e['to_shot_id']) for e in storyboard.get('transition_edges', [])}
     approved_cues = None
     if delivery_cues.FIELD in manifest or any(p in files for p in (delivery_cues.SOURCE_PATH, delivery_cues.POST_PATH)):
         require(manifest.get(delivery_cues.FIELD) == delivery_cues.PROTOCOL
@@ -212,6 +221,8 @@ def verify_target_package(path):
     registered_paths, all_spans, speaks = set(primary.values()) | {row['path'] for row in voices.values()}, {}, False
     for video_id, seg in segments.items():
         _check_timeline(seg, shots, all_spans)
+        if 'segment_layout' in manifest:
+            quad.check_segment(seg, shots, pairs)
         require(seg.get('duration_ms') == seg.get('generation_duration_ms'), f'target duration mismatch: {video_id}')
         meaning = []
         for span in seg['source_spans']:

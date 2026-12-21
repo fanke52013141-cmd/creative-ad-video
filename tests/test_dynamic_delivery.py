@@ -89,6 +89,23 @@ class DynamicDeliveryTests(unittest.TestCase):
         self.artifacts['board_media']['items'] = board_rows
         self.artifacts['video_prompts']['items'] = prompts
 
+    def test_derived_quad_is_portable_and_rechecked(self):
+        from video_flow import quad
+        self.config['segment_layout'] = quad.LAYOUT
+        self.export()
+        manifest = self.manifest()
+        page = self.output / quad.PATH
+        html = page.read_text(encoding='utf-8-sig')
+        self.assertEqual(html.count('<article '), len(manifest['segments']))
+        self.assertEqual(html.count('<img '), len(manifest['boards']))
+        self.assertTrue(verify_package(self.output)['passed'])
+        page.write_text(html.replace('00:00', '09:00'), encoding='utf-8')
+        rec = next(f for f in manifest['files'] if f['role'] == quad.ROLE)
+        rec.update(size=page.stat().st_size, sha256=file_hash(page))
+        (self.output / MANIFEST_PATH).write_text(json.dumps(manifest), encoding='utf-8')
+        with self.assertRaisesRegex(FlowError, 'overview differs'):
+            verify_package(self.output)
+
     def test_dynamic_package_uses_only_prompt_and_media_in_each_segment(self):
         result = self.export()
         self.assertTrue(result['validation']['passed'])

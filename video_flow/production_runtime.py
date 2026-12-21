@@ -45,6 +45,8 @@ def mode_profile(config):
     mode = config['production']['selected_mode']
     profile = dict(config['platform']['modes'][mode], mode=mode)
     profile['prompt_style'] = config['production'].get('prompt_style', 'legacy')
+    if 'segment_layout' in config['production']:
+        profile['segment_layout'] = config['production']['segment_layout']
     if scoped(config['production']):
         profile['frame_contract'] = 'scoped_v1'
     return profile
@@ -65,6 +67,12 @@ def enrich_packet(packet, run, state):
             'board_media': '按切片起始时刻提交单张独立首帧，不拼板，不预演动作结果。',
             'video_prompts': '声明自动生成。action 只写变化与同步声画，camera 写运镜，sound 供复核。若任务带 transition_edges（含空数组），只写本镜动作，生成器会从批准接点自动落词；否则片内镜间沿用 transition。',
         }.get(packet.get('stage'), '按锁定任务及 review_criteria 检查实际产物。')
+        if 'segment_layout' in config['production'] and packet.get('stage') in (
+                'storyboard', 'storyboard_review', 'production_plan', 'production_plan_review'):
+            packet['production_hint'] += (
+                ' 四宫格按生成段审阅，每段含补时最多 30 秒。可同段生成的相邻镜填相同 generation_group，'
+                '跨场保留真实 scene_id 和批准接点。独立生成须写 independent_reason。'
+                '段首自动展示，可另标三处 quad_anchor。保留四格覆盖的全部短切，逐镜首帧不等于逐镜生成视频。')
         if delivery_cues.enabled(config['production']):
             if packet['stage'] in ('edit_sound', 'edit_sound_review'):
                 packet['production_hint'] += (
@@ -353,6 +361,9 @@ def check_artifact(candidate, kind, inputs, config):
         if config['production'].get('prompt_style') == 'dynamic':
             from .transition_contract import validate_storyboard
             validate_storyboard(candidate, inputs['story'])
+            if 'segment_layout' in config['production']:
+                from .quad import check_shots
+                check_shots(candidate['items'])
         else:
             require('transition_edges' not in candidate, 'transition_edges require the dynamic production profile')
         if scoped(config['production']):

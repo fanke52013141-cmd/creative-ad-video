@@ -213,7 +213,7 @@ def export_target_package(run, artifacts, destination, config, *, target='univer
             'voice_references': voices, 'segments': segments,
             **{key: source[key] for key in (
                 'transition_protocol', 'transition_routes', 'transition_handoff_path',
-                'source_shot_max_duration_ms', 'frame_contract', delivery_cues.FIELD,
+                'source_shot_max_duration_ms', 'segment_layout', 'frame_contract', delivery_cues.FIELD,
             ) if key in source},
             'files': [files[k] for k in sorted(files)],
         }

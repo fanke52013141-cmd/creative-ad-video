@@ -26,6 +26,9 @@
     "items": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["id", "scene_id", "order", "duration_ms", "shot_size", "camera_position", "primary_camera_motion", "beat", "action", "start_state", "end_state", "axis", "cut_motivation", "lighting", "sound", "asset_bindings"], "properties": {
       "id": {"type": "string", "minLength": 1}, "shot_id": {"type": "string", "minLength": 1}, "scene_id": {"type": "string", "minLength": 1},
       "continuity_group": {"type": "string", "minLength": 1},
+      "generation_group": {"type": "string", "minLength": 1},
+      "independent_reason": {"type": "string", "minLength": 1},
+      "quad_anchor": {"type": "boolean"},
       "generation_mode": {"enum": ["adaptive", "independent", "continuous_take"]}, "force_independent": {"type": "boolean"},
       "order": {"type": "integer", "minimum": 1}, "duration_ms": {"type": "integer", "minimum": 1},
       "shot_size": {"type": "string", "minLength": 1}, "camera_position": {"type": "string", "minLength": 1}, "primary_camera_motion": {"type": "string", "minLength": 1},

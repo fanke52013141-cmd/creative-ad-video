@@ -6,6 +6,7 @@ an arbitrary model will follow the planned timing or camera instructions.
 from __future__ import annotations
 
 from .contracts import SOURCE_SHOT_MAX_DURATION_MS, FlowError, check_source_shot_duration, require, text
+from . import quad
 
 
 def _integer(value, minimum=0):
@@ -54,7 +55,17 @@ def _limits(platform, *, prompt_style='legacy'):
         continuous = platform.get('max_continuous_take_duration_ms')
         require(_integer(continuous, high) and continuous >= high,
                 'dynamic profile requires max_continuous_take_duration_ms at least max_duration_ms')
+    if 'segment_layout' in platform:
+        require(prompt_style == 'dynamic' and platform['segment_layout'] == quad.LAYOUT,
+                'unsupported segment layout')
+        high = min(high, quad.MAX_MS)
+        require(low <= high, 'platform minimum exceeds quad_v1 capacity')
     return low, high, platform['supports_multi_shot']
+
+
+def _take_limit(platform):
+    limit = platform['max_continuous_take_duration_ms']
+    return min(limit, quad.MAX_MS) if 'segment_layout' in platform else limit
 
 
 def _dynamic_mode(shot):
@@ -77,7 +88,7 @@ def _dynamic_mode(shot):
     return mode
 
 
-def _dynamic_groups(pieces, platform, low, high, target, *, post_boundaries=()):
+def _dynamic_groups(pieces, platform, low, high, target, *, post_boundaries=(), edges=()):
     """Minimize requests, then continuity breaks, padding and target overrun.
 
     Work backwards so a near-full first group need not strand a two-second
@@ -90,7 +101,7 @@ def _dynamic_groups(pieces, platform, low, high, target, *, post_boundaries=()):
     for i in range(count - 1, -1, -1):
         first = pieces[i]['shot']
         mode = _dynamic_mode(first)
-        limit = platform['max_continuous_take_duration_ms'] if mode == 'continuous_take' else high
+        limit = _take_limit(platform) if mode == 'continuous_take' else high
         total = 0
         extras = set()
         for j in range(i, count):
@@ -98,7 +109,8 @@ def _dynamic_groups(pieces, platform, low, high, target, *, post_boundaries=()):
             shot = part['shot']
             if j > i and (mode != 'adaptive' or _dynamic_mode(shot) != 'adaptive'
                           or not platform['supports_multi_shot'] or part['start'] > 0
-                          or first['scene_id'] != shot['scene_id']
+                          or (not quad.can_join(pieces[j-1]['shot'], shot, edges)
+                              if 'segment_layout' in platform else first['scene_id'] != shot['scene_id'])
                           or (pieces[j-1]['shot']['shot_id'], shot['shot_id']) in post_boundaries):
                 break
             total += part['end'] - part['start']
@@ -170,7 +182,7 @@ def _boundary_state(shot, time):
 def build_production_plan(storyboard, platform, *, target_duration_ms=None,
                           max_panels=4, allow_padding=True, prompt_style=None,
                           source_shot_limit=SOURCE_SHOT_MAX_DURATION_MS):
-    """Group adjacent source spans without crossing scenes or inventing action.
+    """Group adjacent spans, allowing only explicitly approved cross-scene cuts.
 
     target_duration_ms is a preference, not a new platform capacity. It closes a
     group once reached, but a short group may grow to reach the platform minimum.
@@ -187,7 +199,7 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
     require(text(mode), 'platform mode must be nonempty')
     pieces = []
     for shot in shots:
-        split_limit = (platform['max_continuous_take_duration_ms']
+        split_limit = (_take_limit(platform)
                        if dynamic and _dynamic_mode(shot) == 'continuous_take' else high)
         if dynamic and _dynamic_mode(shot) == 'continuous_take':
             require(shot['duration_ms'] <= split_limit, f"{shot['shot_id']} exceeds capacity for one continuous take")
@@ -197,7 +209,9 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
         from .transition_routing import needs_post
         post_boundaries = {(e['from_shot_id'], e['to_shot_id']) for e in storyboard.get('transition_edges', [])
                            if needs_post(e)}
-        groups = _dynamic_groups(pieces, platform, low, high, target, post_boundaries=post_boundaries)
+        edges = {(e['from_shot_id'], e['to_shot_id']) for e in storyboard.get('transition_edges', [])}
+        groups = _dynamic_groups(pieces, platform, low, high, target,
+                                 post_boundaries=post_boundaries, edges=edges)
     else:
         groups, current, total = [], [], 0
         for piece in pieces:
@@ -301,6 +315,9 @@ def validate_production_plan(plan, storyboard, platform, *, max_panels=4,
     require(isinstance(segments, list) and segments, 'production plan needs segments')
     require(isinstance(boards, list) and boards, 'production plan needs boards')
     shot_map = {s['shot_id']: s for s in shots}
+    if 'segment_layout' in platform:
+        quad.check_shots(shots)
+        approved_pairs = {(e['from_shot_id'], e['to_shot_id']) for e in storyboard.get('transition_edges', [])}
     spans, video_ids, coverage, sequence = {}, set(), {s['shot_id']: [] for s in shots}, []
     for index, segment in enumerate(segments, 1):
         require(isinstance(segment, dict), 'segment must be an object')
@@ -314,7 +331,7 @@ def validate_production_plan(plan, storyboard, platform, *, max_panels=4,
         style = segment.get('generation_style', 'legacy')
         if dynamic:
             require(style in {'multi_shot', 'continuous_take'}, f'{video_id}: dynamic generation_style required')
-            upper = platform['max_continuous_take_duration_ms'] if style == 'continuous_take' else high
+            upper = _take_limit(platform) if style == 'continuous_take' else high
         else:
             upper = high
         require(_integer(duration, 1) and low <= duration <= upper, f'{video_id}: duration outside platform limits')
@@ -356,7 +373,11 @@ def validate_production_plan(plan, storyboard, platform, *, max_panels=4,
             extras = {k for shot in originals for k in _supplemental_references(shot)}
             require(len(source) + len(extras) <= platform['max_images'],
                     f'{video_id}: source frames and assets exceed image capacity')
-        require(len(scene_ids) == 1, f'{video_id}: segment cannot cross scenes')
+        if 'segment_layout' in platform:
+            quad.check_segment(segment, shot_map, approved_pairs)
+            require(segment.get('scene_id') == originals[0]['scene_id'], f'{video_id}: wrong opening scene')
+        else:
+            require(len(scene_ids) == 1, f'{video_id}: segment cannot cross scenes')
         if 'scene_id' in segment:
             require(segment['scene_id'] in scene_ids, f'{video_id}: wrong scene_id')
         for field, span, time_field in (('continuity_in', source[0], 'source_start_ms'),

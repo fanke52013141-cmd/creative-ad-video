@@ -199,6 +199,16 @@ def render_preview(run, out=None, *, image_overrides=None):
                     shot_to_board.setdefault(sid, []).append(board['board_id'])
 
     sections = []
+    if plan and storyboard and 'production.json' in state.get('standard_hashes', {}):
+        from . import quad
+        production = read(run_path / 'standard' / 'production.json')['production']
+        if production.get('segment_layout') == quad.LAYOUT:
+            images = {b['panels'][0]['span_id']: resolve_img(b['board_id'], board_imgs.get(b['board_id']))
+                      for b in plan['boards']}
+            rows = {s['id']: s for s in storyboard['items']}
+            sheets = quad.cards(plan['segments'], rows, images)
+            sections.append(f'<section><style>{quad.CSS}</style><h2>四宫格 · 每段提交一次</h2>'
+                            f'<p>每格展示该组第一镜的起态。下方保留全部首帧，画面依次全屏播放。</p>{sheets}</section>')
 
     # 1. Stage pipeline overview
     stage_cards = []

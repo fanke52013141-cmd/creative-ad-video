@@ -10,7 +10,7 @@ import re
 import unicodedata
 
 from .contracts import FlowError, require, text
-from . import delivery_cues
+from . import delivery_cues, quad
 from .voice_handoff import VOICE_DIRECTORY, inspect_audio, speech_fragments
 
 ASSET_DIRECTORIES = {'character': '人物资产', 'space': '场景资产', 'prop': '物品资产'}
@@ -200,7 +200,7 @@ def verify_package(path):
             require(target.suffix.lower() == '.mp3' and row.get('format') == 'mp3',
                     f'invalid voice payload: {relative}')
             audio_count += 1
-        elif target.suffix == '.txt':
+        elif target.suffix == '.txt' or (relative == quad.PATH and row.get('role') == quad.ROLE):
             try:
                 body = target.read_text(encoding='utf-8-sig')
             except UnicodeError as exc:
@@ -280,6 +280,13 @@ def verify_package(path):
                 f'invalid asset bindings: {shot["shot_id"]}')
     segments = _index(_rows(manifest.get('segments'), 'segments', nonempty=True), 'video_id', 'segments')
     boards = _index(_rows(manifest.get('boards'), 'boards', nonempty=True), 'board_id', 'boards')
+    quad_mode = 'segment_layout' in manifest
+    if quad_mode:
+        require(dynamic and manifest['segment_layout'] == quad.LAYOUT and
+                files.get(quad.PATH, {}).get('role') == quad.ROLE, 'missing or invalid quad overview')
+        quad.check_shots(shots.values())
+    else:
+        require(quad.PATH not in files, 'unexpected quad overview')
     max_source = manifest.get('source_shot_max_duration_ms')
     if 'source_shot_max_duration_ms' in manifest:
         require(type(max_source) is int and max_source == 30000
@@ -331,6 +338,8 @@ def verify_package(path):
             ({HANDOFF_PATH} if HANDOFF_PATH in files else set()), 'duplicate transition handoff payload')
 
     all_spans = {}
+    approved_pairs = {(r['edge']['from_shot_id'], r['edge']['to_shot_id'])
+                      for r in approved_routes if r['execution'] == 'generation'}
     references_by_segment = {}
     voice_references_by_segment = {}
     span_sequence = []
@@ -349,8 +358,11 @@ def verify_package(path):
                         f'continuous take must cover one source shot: {video_id}')
             require(limits['supports_multi_shot'] or len(segment['source_spans']) == 1,
                     f'multi-shot mode unsupported: {video_id}')
-        require(len({shots[span['shot_id']]['scene_id'] for span in segment['source_spans']}) == 1,
-                f'segment crosses scenes: {video_id}')
+        if quad_mode:
+            quad.check_segment(segment, shots, approved_pairs)
+        else:
+            require(len({shots[span['shot_id']]['scene_id'] for span in segment['source_spans']}) == 1,
+                    f'segment crosses scenes: {video_id}')
         span_sequence.extend((shots[span['shot_id']]['order'], span['source_start_ms']) for span in segment['source_spans'])
         expected_base = f'分镜板/{video_id}/'
         required_segment_files = [('prompt_path', '_视频提示词.txt', 'video_prompt')]
@@ -668,6 +680,8 @@ def verify_package(path):
             require(not any(ref['role'] in ('first_frame', 'last_frame') for ref in matching),
                     f'multi-panel board used as frame: {board_id}')
     require(covered == set(all_spans), 'board coverage mismatch')
+    if quad_mode:
+        require(texts.get(quad.PATH) == quad.overview(manifest), 'quad overview differs from segment evidence')
     image_roles = ('asset_image', 'board_image', 'segment_reference_image')
     segment_reference_paths = {
         ref['path']

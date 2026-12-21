@@ -10,6 +10,8 @@ delivery_evidence_protocol: locked_cues_v1
 platform_profile: platforms/seedance25-user-supplied.yaml
 provider_profile: providers/codex-image.yaml
 board_max_panels: 1
+# One clean image per source span, one 2x2 review sheet per video request.
+segment_layout: quad_v1
 target_segment_duration_ms: 30000
 # Editorial single-shot limit, independent of model request capabilities.
 source_shot_max_duration_ms: 30000

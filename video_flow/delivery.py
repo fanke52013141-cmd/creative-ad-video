@@ -1,6 +1,6 @@
 """Deterministic TXT, image, and voice-reference export of an accepted production snapshot."""
 from __future__ import annotations
-from . import delivery_cues
+from . import delivery_cues, quad
 
 import hashlib
 import json
@@ -145,6 +145,11 @@ def export_production_package(run, artifacts, output, config):
         manifest[delivery_cues.FIELD] = delivery_cues.PROTOCOL
     if 'source_shot_max_duration_ms' in config:
         manifest['source_shot_max_duration_ms'] = config['source_shot_max_duration_ms']
+    if 'segment_layout' in config:
+        require(config['segment_layout'] == quad.LAYOUT and dynamic, 'invalid quad configuration')
+        manifest['segment_layout'] = quad.LAYOUT
+        for target, shot in zip(manifest['shots'], shots):
+            target.update({k: shot[k] for k in quad.FIELDS if k in shot})
     transition_table = None
     if dynamic and 'transition_edges' in artifacts['storyboard']:
         from .transition_contract import validate_storyboard
@@ -555,6 +560,9 @@ def export_production_package(run, artifacts, output, config):
             listing.append(f"{directory}：{category['count']}项" + ('；不适用。' if not category['count'] else '。'))
         if transition_table:
             listing.append('跨生成段剪接与声桥请看剪辑交接.txt，不重复粘贴到视频提示词。')
+        if 'segment_layout' in manifest:
+            add_text(quad.PATH, quad.overview(manifest), quad.ROLE)
+            listing.append(f'按 {quad.PATH} 查看每次提交的镜头顺序。分格只用于审阅。')
         listing += ['', '文件清单：', *sorted(files), '交付清单.txt', '_校验/manifest.json', '_校验/validation_report.json']
         add_text('交付清单.txt', '\n'.join(listing), 'delivery_list')
         manifest['files'] = [files[key] for key in sorted(files)]
