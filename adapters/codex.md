@@ -12,7 +12,8 @@
 ## 子 Agent 执行规范（已内嵌在 `drive` 生成的 `spawn_args.prompt` 中）
 
 - **文本 / 提示词 / 评审子 Agent**：直接复制并填写 `tasks/<TASK_ID>.template.json` 骨架，保存到 `work/<TASK_ID>/candidate.json`，然后运行 `python -m video_flow verify-candidate <RUN> <TASK_ID>` 直到返回 `"status": "ok"`（无需手写 `receipt.json`）。
-- **媒体生成子 Agent（`asset_media` / `board_media`）**：将 `packet.fanout.reference_images` 中的已审参考图绝对路径传入 Codex 原生生图能力，一任务一图，自行目检后执行 `python -m video_flow prepare-media <RUN> <TASK_ID> --source <原图> --prompt "<提示词>"` 完成自动画幅适配（`image_fit: cover`）、哈希计算与自检。
+- **混合媒体卡片的来源选择**：启动子 Agent 前二选一。已有本地图时执行卡片的 `optional_import_instead`；导入成功后该项不再 spawn 或 complete，仍进入独立目检。只替换未绑定、没有产出的来源选择预留，不覆盖正在执行的任务；重复导入同一原文件不会多记一次。
+- **媒体生成子 Agent（`asset_media` / `board_media`）**：混合模式下，调用生图之前按 `spawn_args.prompt` 用真实子 Agent ID 执行 `python -m video_flow bind <RUN> <TASK_ID> <ACTUAL_SUBAGENT_ID>`；不明 ID 或绑定失败就停止，不调用生图。绑定成功后，将 `packet.fanout.reference_images` 中的已审参考图绝对路径传入 Codex 原生生图能力，一任务一图，自行目检后执行 `python -m video_flow prepare-media <RUN> <TASK_ID> --source <原图> --prompt "<提示词>"` 完成画幅适配（`image_fit: cover`）、哈希计算与自检。
 - **独立目检评审**：媒体评审模板已自动预填每个目标项的 `target_id` 与真实 `media_sha256`，评审员必须实际打开每张图并将 `observations` 中的 `"待补"` 替换为具体可见画面细节。
 
 ## 防越轨保护与推荐开场词

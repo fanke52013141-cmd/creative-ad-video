@@ -10,6 +10,7 @@ import re
 import unicodedata
 
 from .contracts import FlowError, require, text
+from . import delivery_cues
 from .voice_handoff import VOICE_DIRECTORY, inspect_audio, speech_fragments
 
 ASSET_DIRECTORIES = {'character': '人物资产', 'space': '场景资产', 'prop': '物品资产'}
@@ -207,6 +208,8 @@ def verify_package(path):
             require(text(body), f'empty text: {relative}')
             require('{{ref:' not in body, f'unresolved reference token: {relative}')
             texts[relative] = body
+        elif relative == delivery_cues.SOURCE_PATH and row.get('role') == delivery_cues.SOURCE_ROLE:
+            pass  # Parsed and validated after the shot and segment index is available.
         else:
             raise FlowError(f'unexpected payload format: {relative}')
     for relative, role in (('剧本.txt', 'story'), ('详细分镜.txt', 'storyboard'), ('交付清单.txt', 'delivery_list')):
@@ -277,6 +280,28 @@ def verify_package(path):
                 f'invalid asset bindings: {shot["shot_id"]}')
     segments = _index(_rows(manifest.get('segments'), 'segments', nonempty=True), 'video_id', 'segments')
     boards = _index(_rows(manifest.get('boards'), 'boards', nonempty=True), 'board_id', 'boards')
+    max_source = manifest.get('source_shot_max_duration_ms')
+    if 'source_shot_max_duration_ms' in manifest:
+        require(type(max_source) is int and max_source == 30000
+                and all(row['duration_ms'] <= max_source for row in shots.values()),
+                'source shot exceeds locked 30-second maximum or invalid profile')
+    approved_cues = None
+    if delivery_cues.FIELD in manifest or any(p in files for p in (delivery_cues.SOURCE_PATH, delivery_cues.POST_PATH)):
+        require(dynamic and manifest.get(delivery_cues.FIELD) == delivery_cues.PROTOCOL
+                and files.get(delivery_cues.SOURCE_PATH, {}).get('role') == delivery_cues.SOURCE_ROLE,
+                'invalid locked cue delivery protocol or missing approved source')
+        try:
+            cue_source = json.loads(package_path(root, delivery_cues.SOURCE_PATH).read_text(encoding='utf-8-sig'))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise FlowError('unreadable approved cue source') from exc
+        approved_cues = delivery_cues.locked_cues(cue_source, list(shots.values()), list(segments.values()))
+        expected_post = delivery_cues.post_text(approved_cues)
+        if expected_post:
+            require(files.get(delivery_cues.POST_PATH, {}).get('role') == delivery_cues.POST_ROLE
+                    and texts.get(delivery_cues.POST_PATH) == expected_post.rstrip() + '\n',
+                    'missing or altered approved post sound handoff')
+        else:
+            require(delivery_cues.POST_PATH not in files, 'unexpected approved post sound handoff')
     from .transition_routing import HANDOFF_PATH, HANDOFF_ROLE, PROTOCOL, handoff_text, in_segment, post_handles, route_edges
     transition_opt_in = 'transition_protocol' in manifest
     approved_routes = []
@@ -525,6 +550,12 @@ def verify_package(path):
             require('transition_edges' not in segment and 'transition_handles' not in segment,
                     f'prompt transition fields without a delivery protocol: {video_id}')
 
+        if approved_cues is not None:
+            locked_for_video = [c for c in approved_cues if c['video_id'] == video_id]
+            require(segment.get('locked_cues') == locked_for_video, f'approved cue inventory mismatch: {video_id}')
+            delivery_cues.check_prompt(prompt, segment, locked_for_video)
+        else:
+            require('locked_cues' not in segment, f'locked cues without delivery protocol: {video_id}')
         if dynamic and manifest.get('frame_contract') == 'scoped_v1':
             from .voice_handoff import check_attributed_cues
             check_attributed_cues(body, segment, dialogue_cues)
@@ -666,4 +697,7 @@ def verify_package(path):
                if transition_opt_in else {}),
             'platform_binding_status': 'pending', 'external_result_status': 'unverified',
             'creative_quality_verified': False, 'synthetic': manifest['synthetic'],
-            'platform_capacity_checked': limits is not None}
+            'platform_capacity_checked': limits is not None,
+            **({'locked_cues_checked': len(approved_cues),
+               'approved_post_sounds_checked': sum(c['delivery'] == 'post' for c in approved_cues)}
+               if approved_cues is not None else {})}

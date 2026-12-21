@@ -6,7 +6,7 @@ from pathlib import PureWindowsPath
 import re
 import unicodedata
 
-from .contracts import require
+from .contracts import SOURCE_SHOT_MAX_DURATION_MS, check_source_shot_duration, require
 from .profiles import validate_schema
 
 _RESERVED = re.compile(r'^(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)', re.I)
@@ -119,7 +119,7 @@ def registry_check(assets, media=None, shot_ids=None):
     return keys
 
 
-def storyboard_check(value, inputs):
+def storyboard_check(value, inputs, *, source_shot_limit=SOURCE_SHOT_MAX_DURATION_MS):
     validate_schema('storyboard', value)
     items = value['items']
     ids = [x['id'] for x in items]
@@ -127,6 +127,8 @@ def storyboard_check(value, inputs):
     require([x['order'] for x in items] == list(range(1, len(items) + 1)), 'storyboard.items: order must be contiguous from 1')
     for row in items:
         require('duration_seconds' not in row, f"storyboard.{row['id']}: use duration_ms only")
+        if source_shot_limit is not None:
+            check_source_shot_duration(row['duration_ms'], row['id'], limit=source_shot_limit)
         require(row.get('shot_id', row['id']) == row['id'], f"storyboard.{row['id']}.shot_id: alias mismatch")
     brief = inputs.get('brief', {})
     if 'duration_ms' in brief:

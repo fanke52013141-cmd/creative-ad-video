@@ -5,13 +5,13 @@ from html import escape
 import os
 from pathlib import Path
 
-from .contracts import require
+from .frame_scope import binding_view, scoped
 from .storage import read, inside
 
 
 def _sec(ms):
     if isinstance(ms, (int, float)):
-        return f'{ms / 1000:.2f}'.rstrip('0').rstrip('.') + 's'
+        return f'{ms / 1000:.3f}'.rstrip('0').rstrip('.') + 's'
     return ''
 
 
@@ -46,6 +46,95 @@ def _load_artifact(run, state, name):
         return None
     path = inside(run, ref['path'], True)
     return read(path)
+
+
+def _span_views(shot, assets, start, scoped_frames):
+    """Report approved views for this start, not for the whole source shot."""
+    if start and not scoped_frames:
+        return '此切点未锁定可见视图'
+    labels, known = [], False
+    for bind in shot.get('asset_bindings', []):
+        aid = bind['asset_id']
+        asset = assets.get(aid)
+        if asset is None or type(bind.get('visible_in_first_frame')) is not bool:
+            continue
+        known = True
+        if scoped_frames:
+            visible, view = binding_view(shot, bind, asset, start)
+        else:
+            visible, view = bind['visible_in_first_frame'], bind.get('first_frame_view')
+        if visible:
+            available = {r['view'] for r in asset.get('media_requirements', [])
+                         if r.get('required', True) and r['state_id'] == bind['state_id']}
+            view = view or (next(iter(available)) if len(available) == 1 else '未指定单一视图')
+            labels.append(f'{aid}.{bind["state_id"]} · {view}')
+    return '；'.join(labels) if labels else ('无已标可见资产' if known else '未登记可见视图')
+
+
+def _span_cards(plan, storyboard, assets, board_imgs, observations, resolve_img, scoped_frames,
+                *, item_states=None, review_status=None):
+    """Build one review card per planned span; a missing sibling remains visible."""
+    shots = {shot['id']: shot for shot in storyboard.get('items', [])}
+    by_asset = {asset['id']: asset for asset in assets.get('items', [])}
+    by_span = {}
+    for board in plan.get('boards', []):
+        for panel in board.get('panels', []):
+            by_span.setdefault((board.get('video_id'), panel.get('span_id')), []).append((board, panel))
+    cards = []
+    item_states = item_states or {}
+    for segment in plan.get('segments', []):
+        vid = segment['video_id']
+        for span in segment.get('source_spans', []):
+            span_id, sid = span['span_id'], span['shot_id']
+            start, end = span['source_start_ms'], span['source_end_ms']
+            shot = shots.get(sid, {})
+            linked = by_span.get((vid, span_id), [])
+            images, notes, pose = [], [], None
+            for board, panel in linked:
+                bid = board['board_id']
+                single = board.get('kind') == 'single_frame' and panel.get('frame_role') == 'first_frame'
+                if single and panel.get('source_time_ms') == start:
+                    pose = panel.get('composition')
+                label = '首帧' if single else '整板（非本切片独立首帧）'
+                media = board_imgs.get(bid)
+                src = resolve_img(bid, media)
+                if not src:
+                    cell_status = (item_states.get(bid) or {}).get('status')
+                    state_label = {'blocked': '生成受阻', 'needs_input': '待补资料',
+                                   'tool_blocked': '工具受阻', 'dispatched': '已派发',
+                                   'running': '生成中'}.get(cell_status, '待生成')
+                    images.append(f'<div class="placeholder">{state_label}：{escape(bid)} · {label}</div>')
+                    continue
+                row = observations.get(bid, {})
+                reviewed = bool(media and media.get('sha256')
+                                and media['sha256'] == row.get('media_sha256') and row.get('observation'))
+                status = ('已通过' if reviewed and review_status == 'accepted'
+                          else '有审查记录' if reviewed else '待复核')
+                images.append(f'<figure><img src="{escape(src)}" alt="{escape(bid)} {label}">'
+                              f'<figcaption>{escape(bid)} · {label} · {status}</figcaption></figure>')
+                if reviewed:
+                    notes.append(f'<p class="muted"><strong>{escape(bid)} 审核观察：</strong>'
+                                 f'{escape(row["observation"])}</p>')
+            if pose is None:
+                pose = shot.get('start_state') if start == 0 else shot.get('split_states', {}).get(str(start))
+            views = _span_views(shot, by_asset, start, scoped_frames)
+            position = (shot.get('split_camera_positions', {}).get(str(start)) or shot.get('camera_position'))
+            cam = ' · '.join(value for value in (shot.get('shot_size'), position,
+                                                  shot.get('primary_camera_motion')) if value)
+            boards = '、'.join(board['board_id'] for board, _ in linked) or '未登记'
+            content = ''.join(images) or '<div class="placeholder">计划未绑定板图</div>'
+            cards.append(
+                f'<div class="card shot-card span-card" data-span-id="{escape(span_id)}" '
+                f'data-source-start-ms="{start}" data-source-end-ms="{end}">'
+                f'<div class="shot-media">{content}</div><div class="shot-body">'
+                f'<div class="card-head"><strong>{escape(sid)} · {escape(span_id)}</strong>'
+                f'<span class="muted">镜内 {_sec(start)}–{_sec(end)}</span></div>'
+                f'<p class="muted">{escape(vid)} / {escape(boards)} · {escape(cam)}</p>'
+                f'<p><strong>此切点起态：</strong>{escape(pose or "未登记")}</p>'
+                f'<p class="muted"><strong>计划可见视图：</strong>{escape(views)}</p>'
+                + ''.join(notes) + '</div></div>'
+            )
+    return cards
 
 
 def render_preview(run, out=None, *, image_overrides=None):
@@ -187,7 +276,21 @@ def render_preview(run, out=None, *, image_overrides=None):
         sections.append(f'<section><h2>资产设定与参考图（{len(asset_imgs)} 张已出图）</h2><div class="cards two-col">{"".join(cards)}</div></section>')
 
     # 5. Storyboard & First Frames
-    if storyboard:
+    span_cards = []
+    if storyboard and plan and any(seg.get('source_spans') for seg in plan.get('segments', [])):
+        config = (read(run_path / 'standard' / 'production.json')['production']
+                  if 'production.json' in state.get('standard_hashes', {}) else {})
+        review = _load_artifact(run_path, state, 'board_media_review') or {}
+        observations = {row['target_id']: row for row in review.get('observations', [])}
+        span_cards = _span_cards(
+            plan, storyboard, assets or {}, board_imgs, observations, resolve_img, scoped(config),
+            item_states=state['stages'].get('board_media', {}).get('item_states', {}),
+            review_status=state['stages'].get('board_media_review', {}).get('status'),
+        )
+    if span_cards:
+        sections.append(f'<section><h2>分镜与逐镜首帧（{len(span_cards)} 个切片）</h2>'
+                        f'<div class="cards">{"".join(span_cards)}</div></section>')
+    elif storyboard:
         cards = []
         sound_by_shot = {x['shot_id']: x for x in (edit_sound or {}).get('items', [])}
         for sh in storyboard.get('items', []):

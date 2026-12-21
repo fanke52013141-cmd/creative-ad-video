@@ -362,13 +362,14 @@ def dispatch(run, stage, item=None, executor_type='agent'):
             ref = state['story_source'].copy()
             packet['inputs']['story_source'] = {'text': inside(run, ref['path'], True).read_text(encoding='utf-8'), **ref}
             packet['input_refs']['story_source'] = ref
-        # Revision repair receives only the previous review, never unrelated history.
+        # Revision repair receives the prior review and/or explicit user request, not unrelated history.
         if not row.get('reviews'):
             feedback = state['stages'][stage].get('feedback')
             if feedback:
                 path = inside(run, feedback['path'], True)
                 require(digest(path) == feedback['sha256'], 'feedback hash mismatch')
                 packet['repair_feedback'] = read(path)
+            _apply_user_revision(run, state['stages'][stage], packet)
         packet['input_hashes'] = {k: v['sha256'] for k, v in packet['input_refs'].items()}
         if state.get('version') == '0.2.0':
             from .production_runtime import enrich_packet
@@ -506,6 +507,7 @@ def dispatch_item(run, state, workflow, row, item, executor_type='agent'):
                     packet['repair_feedback']['reason'] = r['reason']
         else:
             packet['repair_feedback'] = feedback_value
+    _apply_user_revision(run, entry, packet, item=item)
     packet['input_hashes'] = {k: v['sha256'] for k, v in packet['input_refs'].items()}
     if executor_type == 'agent':
         from .templates import write_candidate_template
@@ -594,13 +596,74 @@ def invalidate_state(state, workflow, stage, reason):
         row.pop('item_states', None)
         row.pop('results', None)
         row.pop('feedback', None)
+        row.pop('user_revision', None)
+        row.pop('item_revisions', None)
     event(state, 'invalidate', stage=stage, reason=reason)
+
+
+def _record_user_revision(run, state, stage, reason, item=None):
+    '''Pin the requested change separately from current creative inputs.'''
+    entry = state['stages'][stage]
+    previous_ref = state['artifacts'].get(stage)
+    if previous_ref is None:
+        previous_ref = next(({k: v for k, v in old.items() if k != 'stage'}
+                             for old in reversed(state['history']) if old['stage'] == stage), None)
+    value = {'source': 'user', 'scope': 'item' if item is not None else 'stage',
+             'reason': reason, 'previous_ref': previous_ref}
+    if item is not None:
+        value['item'] = item
+        if item in entry['results']:
+            value['previous_item'] = entry['results'][item]
+    elif 'results' in entry:
+        value['previous_items'] = entry['results']
+    path = run / 'artifacts' / stage / ('revision-request-' + uuid.uuid4().hex + '.json')
+    write(path, value)
+    return {'path': path.relative_to(run).as_posix(), 'sha256': digest(path)}
+
+
+def _apply_user_revision(run, entry, packet, item=None):
+    ref = entry.get('item_revisions', {}).get(item) or entry.get('user_revision')
+    if not ref:
+        return
+    path = inside(run, ref['path'], True)
+    require(digest(path) == ref['sha256'], 'revision request hash mismatch')
+    revision = read(path)
+    feedback = {key: revision[key] for key in ('source', 'scope', 'reason')}
+    if item is not None:
+        feedback['item'] = item
+    previous_ref = revision['previous_ref']
+    if previous_ref:
+        path = inside(run, previous_ref['path'], True)
+        require(digest(path) == previous_ref['sha256'], 'previous revision hash mismatch')
+        value = read(path)
+        if item is not None:
+            value = next((row for row in value.get('items', []) if row.get('item') == item), None)
+        if value is not None:
+            feedback['previous'] = {'artifact': value}
+            if item is None:
+                feedback['previous']['ref'] = previous_ref
+            else:
+                # Bind the historical item without telling a worker to open
+                # the whole assembled artifact, which also contains siblings.
+                feedback['previous']['aggregate_revision'] = previous_ref['revision']
+                feedback['previous']['aggregate_sha256'] = previous_ref['sha256']
+    # A completed item in a partially assembled stage may be newer than the
+    # last aggregate. Surface only that item and do not mislabel its revision.
+    if item is not None:
+        local = revision.get('previous_item', revision.get('previous_items', {}).get(item))
+        if local is not None and local != feedback.get('previous', {}).get('artifact'):
+            feedback['previous'] = {'artifact': local}
+    if 'repair_feedback' in packet:
+        feedback['independent_review'] = packet['repair_feedback']
+    packet['repair_feedback'] = feedback
 
 
 def invalidate_item(run, stage, item, reason):
     """Reopen exactly one fanout item; its siblings keep their accepted results."""
     require(text(reason), 'invalidation reason required')
+    run = Path(run)
     with transaction(run) as state:
+        integrity(run, state)
         workflow = standard(run, state)
         require(stage in state['stages'], 'unknown stage')
         row = next(x for x in workflow['stages'] if x['id'] == stage)
@@ -608,6 +671,8 @@ def invalidate_item(run, stage, item, reason):
         entry = state['stages'][stage]
         require('item_states' in entry and item in entry['item_states'], 'unknown fanout item: ' + str(item))
         cell = entry['item_states'][item]
+        request = _record_user_revision(run, state, stage, reason, item)
+        entry.setdefault('item_revisions', {})[item] = request
         if cell.get('task_id'):
             state['tasks'][cell['task_id']]['status'] = 'stale'
         entry['results'].pop(item, None)
@@ -615,6 +680,7 @@ def invalidate_item(run, stage, item, reason):
         if stage in state['artifacts']:
             state['history'].append({'stage': stage, **state['artifacts'].pop(stage)})
         entry['status'] = 'in_progress'
+        entry.pop('approval', None)
         invalidate_downstream(run, state, workflow, stage, {item})
         event(state, 'invalidate_item', stage=stage, item=item, reason=reason)
     return status(run)
@@ -624,13 +690,17 @@ def invalidate(run, stage, reason, item=None):
     if item is not None:
         return invalidate_item(run, stage, item, reason)
     require(text(reason), 'invalidation reason required')
+    run = Path(run)
     with transaction(run) as state:
+        integrity(run, state)
         workflow = standard(run, state)
         require(stage in state['stages'], 'unknown stage')
         row = next(x for x in workflow['stages'] if x['id'] == stage)
         # Invalidating a review must reopen its target, not leave an accepted source orphaned.
         origin = row.get('reviews', stage)
+        request = _record_user_revision(run, state, origin, reason)
         invalidate_state(state, workflow, origin, reason)
+        state['stages'][origin]['user_revision'] = request
     return {'invalidated_from': origin}
 
 
@@ -1073,8 +1143,17 @@ def validate(run, scope='delivery'):
 
 
 def verify_package(path):
-    from .delivery_validation import verify_package as verify
-    return verify(path)
+    from .delivery_validation import MANIFEST_PATH, package_path, verify_package as verify
+    from .target_validation import TARGET_SCHEMA, verify_target_package
+    root = Path(path).absolute()
+    if root.is_dir() and not root.is_symlink():
+        try:
+            manifest = read(package_path(root, MANIFEST_PATH))
+        except (OSError, UnicodeError, ValueError):
+            manifest = None
+        if isinstance(manifest, dict) and manifest.get('schema_version') == TARGET_SCHEMA:
+            return verify_target_package(root)
+    return verify(root)
 
 
 def auto_plan(run, auto_review=None):

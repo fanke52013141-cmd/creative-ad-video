@@ -1,5 +1,6 @@
 """Deterministic TXT, image, and voice-reference export of an accepted production snapshot."""
 from __future__ import annotations
+from . import delivery_cues
 
 import hashlib
 import json
@@ -136,6 +137,14 @@ def export_production_package(run, artifacts, output, config):
                            'asset_bindings': row.get('asset_bindings', [])} for row in shots],
                 'source_content_hashes': {name: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
                     for name, value in artifacts.items() if isinstance(value, dict)}}
+    cue_source = approved_cues = None
+    if delivery_cues.enabled(config):
+        require(dynamic, 'locked cues require dynamic Seedance output')
+        cue_source = delivery_cues.snapshot(artifacts['story'], artifacts['edit_sound'])
+        approved_cues = delivery_cues.locked_cues(cue_source, shots, segments)
+        manifest[delivery_cues.FIELD] = delivery_cues.PROTOCOL
+    if 'source_shot_max_duration_ms' in config:
+        manifest['source_shot_max_duration_ms'] = config['source_shot_max_duration_ms']
     transition_table = None
     if dynamic and 'transition_edges' in artifacts['storyboard']:
         from .transition_contract import validate_storyboard
@@ -214,6 +223,12 @@ def export_production_package(run, artifacts, output, config):
     try:
         for directory in (*ASSET_DIRECTORIES.values(), VOICE_DIRECTORY, '分镜板', '_校验'):
             (temporary / directory).mkdir()
+        if approved_cues is not None:
+            add_text(delivery_cues.SOURCE_PATH, json.dumps(cue_source, ensure_ascii=False, indent=2),
+                     delivery_cues.SOURCE_ROLE)
+            post_sound = delivery_cues.post_text(approved_cues)
+            if post_sound:
+                add_text(delivery_cues.POST_PATH, post_sound, delivery_cues.POST_ROLE)
         story_text = _story_text(story)
         if dynamic and artifacts['story'].get('transition_intents'):
             story_text += '\n镜头接点意图（仅关键节拍）\n'
@@ -465,9 +480,13 @@ def export_production_package(run, artifacts, output, config):
                         video_id, prompt_text, voices, dialogue_cues,
                         character_ids=character_ids,
                     )
+            locked_for_video = None if approved_cues is None else [c for c in approved_cues if c['video_id'] == video_id]
+            if locked_for_video is not None:
+                delivery_cues.check_prompt(prompt_text, segment, locked_for_video)
             add_text(prompt_path, prompt_text, 'video_prompt')
             if dynamic:
                 manifest['segments'].append({**segment, 'prompt_path': prompt_path,
+                                             **({'locked_cues': locked_for_video} if locked_for_video is not None else {}),
                                              'references': refs,
                                              'storyboard_declarations': declarations,
                                              'voice_references': segment_voice_refs,

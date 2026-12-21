@@ -11,7 +11,7 @@ from string import Formatter
 from jsonschema import Draft202012Validator
 import yaml
 
-from .contracts import FlowError, require
+from .contracts import SOURCE_SHOT_MAX_DURATION_MS, FlowError, require
 
 SCHEMA_ROOT = Path(__file__).resolve().parent / 'schemas' / 'v02'
 
@@ -28,6 +28,8 @@ def validate_schema(name, value):
 
 def production_config_check(config):
     validate_schema('production_config', config)
+    require('delivery_evidence_protocol' not in config or config.get('prompt_style') == 'dynamic',
+            'delivery_evidence_protocol requires dynamic prompts')
     cost = config['budget']['max_total_cost']
     require(cost is None or math.isfinite(cost), 'production_config.budget.max_total_cost: expected finite number')
     for literal, field, spec, conversion in Formatter().parse(config['delivery']['directory_name']):
@@ -76,6 +78,9 @@ def load_production_bundle(path):
         require(isinstance(value, dict), f'{source.name}: expected a configuration object')
         return value
     production = production_config_check(read_yaml(path))
+    # Freeze the current source-shot policy only while creating a new bundle.
+    # Loading an old run reads its saved JSON directly and does not add it.
+    production.setdefault('source_shot_max_duration_ms', SOURCE_SHOT_MAX_DURATION_MS)
     def local_profile(value):
         relative = Path(value)
         require(not relative.is_absolute() and '..' not in relative.parts,

@@ -5,14 +5,14 @@ an arbitrary model will follow the planned timing or camera instructions.
 """
 from __future__ import annotations
 
-from .contracts import FlowError, require, text
+from .contracts import SOURCE_SHOT_MAX_DURATION_MS, FlowError, check_source_shot_duration, require, text
 
 
 def _integer(value, minimum=0):
     return type(value) is int and value >= minimum
 
 
-def _shots(storyboard):
+def _shots(storyboard, source_shot_limit):
     require(isinstance(storyboard, dict), 'storyboard must be an object')
     rows = storyboard.get('items')
     require(isinstance(rows, list) and rows, 'storyboard items must not be empty')
@@ -24,7 +24,7 @@ def _shots(storyboard):
         require(not ('shot_id' in row and 'id' in row) or row['shot_id'] == row['id'],
                 f'{shot_id}: conflicting shot ids')
         require(text(row.get('scene_id')), f'{shot_id}: scene_id required')
-        require(_integer(row.get('duration_ms'), 1), f'{shot_id}: positive integer duration_ms required')
+        check_source_shot_duration(row.get('duration_ms'), shot_id, limit=source_shot_limit)
         require(_integer(row.get('order'), 1), f'{shot_id}: positive integer order required')
         ids.add(shot_id)
         orders.append(row['order'])
@@ -168,7 +168,8 @@ def _boundary_state(shot, time):
 
 
 def build_production_plan(storyboard, platform, *, target_duration_ms=None,
-                          max_panels=4, allow_padding=True, prompt_style=None):
+                          max_panels=4, allow_padding=True, prompt_style=None,
+                          source_shot_limit=SOURCE_SHOT_MAX_DURATION_MS):
     """Group adjacent source spans without crossing scenes or inventing action.
 
     target_duration_ms is a preference, not a new platform capacity. It closes a
@@ -176,7 +177,7 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
     """
     prompt_style = _prompt_style(platform, prompt_style)
     dynamic = prompt_style == 'dynamic'
-    shots = _shots(storyboard)
+    shots = _shots(storyboard, source_shot_limit)
     low, high, multi = _limits(platform, prompt_style=prompt_style)
     require(_integer(max_panels, 1) and max_panels <= 4, 'max_panels must be 1..4')
     require(type(allow_padding) is bool, 'allow_padding must be boolean')
@@ -282,16 +283,16 @@ def build_production_plan(storyboard, platform, *, target_duration_ms=None,
             segment['transition_edges'] = in_segment(routes, segment['video_id'])
             segment['transition_handles'] = post_handles(routes, segment['video_id'])
     validate_production_plan(result, storyboard, platform, max_panels=max_panels,
-                             prompt_style=prompt_style)
+                             prompt_style=prompt_style, source_shot_limit=source_shot_limit)
     return result
 
 
 def validate_production_plan(plan, storyboard, platform, *, max_panels=4,
-                             prompt_style=None):
+                             prompt_style=None, source_shot_limit=SOURCE_SHOT_MAX_DURATION_MS):
     """Reject missing/overlapping source coverage, time gaps and unusable boards."""
     prompt_style = _prompt_style(platform, prompt_style)
     dynamic = prompt_style == 'dynamic'
-    shots = _shots(storyboard)
+    shots = _shots(storyboard, source_shot_limit)
     low, high, multi = _limits(platform, prompt_style=prompt_style)
     require(_integer(max_panels, 1) and max_panels <= 4, 'max_panels must be 1..4')
     require(isinstance(plan, dict) and plan.get('type') == 'production_plan' and

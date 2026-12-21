@@ -31,7 +31,7 @@ storyboard.items 每镜有id、order、scene_id、beat、action、start_state、
 
 在生产配置中设置 `prompt_style: dynamic` 和 `board_max_panels: 1`，选定支持原生声音的配置。所有资产绑定都明确 `visible_in_first_frame`。该属性表示该镜首帧是否能看见绑定物。后入画的人物和关键道具设为 false，可用 `supplemental_view` 指定已批准的视图。未指定时选当前状态首个必需视图。场景参与首帧设计，不进入视频图片占位。对首帧可见性进行人工目检，程序不自动猜测图片内容。
 
-每条源镜可指定 `generation_mode`。默认 adaptive 将同场相邻镜头按时长和上传图片容量合并。在相同请求数下优先保护 `continuity_group` 相同的相邻动作或对话，再减少补时。independent 或 force_independent=true 保持独立。continuous_take 要求一条连续源镜，不能通过切镜重置摄影机。示例配置多镜 30 秒，连续单镜 45 秒。超出普通容量的可拆镜必须提供 `split_points_ms` 和以时间字符串为键的 `split_states`，续段由新起态制作首帧。长镜超过单次上限时交导演调整。
+每条源镜可指定 `generation_mode`。默认 adaptive 将同场相邻镜头按时长和上传图片容量合并。在相同请求数下优先保护 `continuity_group` 相同的相邻动作或对话，再减少补时。independent 或 force_independent=true 保持独立。continuous_take 要求一条连续源镜，不能通过切镜重置摄影机。新建制作 run 冻结 `source_shot_max_duration_ms: 30000`，任何单源镜（含 continuous_take）均不得超过 30 秒；一个场次或成片可更长。生成段 V 的限时仍取自所选模式：若平台单次容量小于一个合规源镜且该镜允许拆段，提供 `split_points_ms` 与以时间字符串为键的 `split_states`，为每个续段另做首帧；同一源镜被拆成多个请求，仍不改变该源镜的叙事时长。原已锁定且没有源镜政策字段的历史 run 继续按原契约核验。
 
 完整计划由 `video_flow.production_runtime.plan_from_inputs(packet["inputs"], packet["production"])` 生成。每个 source span 对应一张 single_frame，角色 first_frame，时间严格等于 span 起点。分段后仅给视频工作者当前切片，禁止重新编号源镜。实际上传槽位由每段的分镜顺序和去重后的补充视图确定。图片与声音分别按 01_、02_ 编号。brief.distribution 为 vertical 时独立首帧按 720×1280 输出，其他情况沿用默认横幅 1280×720。
 
@@ -100,9 +100,9 @@ Codex 协调方式见[Codex 协调适配指南](../adapters/codex.md)。使用 `
 ### 首帧契约 scoped_v1（新动态项目）
 
 新版示例锁定 `frame_contract: scoped_v1`；已有运行不因升级改变。分镜导演在生产分镜顶层一次性分类原约束，不增设逐镜全量问卷：
-`"frame_rule_scope":{"brief":{"0":"all","1":[]},"style":{"LIGHT":"all","REVEAL":["S009"]}}`。brief 键为 constraints 从 0 开始的索引，style 键为规则 id。`all` 是经导演确认可以发给每一镜的规则；数组只发指定镜头；`[]` 仅用于音频、交付等不适用于首帧的规则。各列须逐条覆盖，不猜测未标记规则。原文混有全局与后镜揭示时，先把规则拆原子项，再分类。不可把一句全片剧情标为全局画面约束。
+`"frame_rule_scope":{"brief":{"0":"all","1":[]},"style":{"LIGHT":"all","REVEAL":{"S001":[12000]}}}`。brief 键为 constraints 从 0 开始的索引，style 键为规则 id。`all` 发给所有首帧；镜号数组如 `["S009"]` 发给该源镜的所有开拍点；精确对象如 `{"S001":[12000]}` 只发给该源镜 12000 毫秒开拍的续段（时间只能填 0 或该镜已声明的 `split_points_ms`）；`[]` 表示不适用于首帧。模板用不可提交的 `null` 提醒逐条分类，不默认把后镜剧情打给前面。原文混有全局与后镜揭示时，先按原义拆分再分类。
 
-对于涉及翻面、读屏、正反试卷等的绑定，标 `view_sensitive:true` 并指定 `first_frame_view`。批准的多视图绑定在可见首帧只进一个匹配视图。可拆长镜有实际切点时，仅对多视图、晚入画或视角敏感绑定明确切点状态（例如 `"split_visibility":{"10000":{"visible":true,"view":"back"},"20000":{"visible":true,"view":"front"}}`；仍未入画填 `{"visible":false}`）。`split_states` 仍描述各切点动作起态；文字不能代替引用选择。允许有动机的亮屏，不设置「所有屏幕禁拍」规则。普通单视图且已入画的绑定无须逐切点重复声明，消失时仍应标 false。
+对于涉及翻面、读屏、正反试卷等的绑定，标 `view_sensitive:true` 并指定 `first_frame_view`。批准的多视图绑定在可见首帧只进一个匹配视图。可拆长镜有实际切点时，仅对多视图、晚入画或视角敏感绑定明确切点状态（例如 `"split_visibility":{"10000":{"visible":true,"view":"back"},"20000":{"visible":true,"view":"front"}}`；仍未入画填 `{"visible":false}`）。`split_states` 仍描述各切点动作起态，机位确实变了才用 `"split_camera_positions":{"12000":"孩子右侧过肩"}`；文字不能代替引用选择。允许有动机的亮屏，不设置「所有屏幕禁拍」规则。普通单视图且已入画的绑定无须逐切点重复声明，消失时仍应标 false。
 
 ## 逐图片证据、返修与缺材料暂停（新锁定的制作 run）
 

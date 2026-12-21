@@ -51,30 +51,31 @@ class DynamicPlanningTests(unittest.TestCase):
         plan = build_production_plan(data, PROFILE)
         self.assertEqual([len(segment['source_spans']) for segment in plan['segments']], [3, 1])
 
-    def test_continuous_take_can_use_the_45_second_provider_limit(self):
+    def test_old_frozen_policy_can_still_use_the_45_second_provider_limit(self):
         data = {'items': [shot(1, duration=45000, generation_mode='continuous_take')]}
-        plan = build_production_plan(data, PROFILE)
+        plan = build_production_plan(data, PROFILE, source_shot_limit=None)
         self.assertEqual(plan['segments'][0]['generation_style'], 'continuous_take')
         self.assertEqual(plan['segments'][0]['generation_duration_ms'], 45000)
         self.assertEqual(len(plan['boards']), 1)
         with self.assertRaisesRegex(FlowError, 'exceeds capacity'):
             build_production_plan({'items': [shot(1, duration=46000,
-                                                   generation_mode='continuous_take')]}, PROFILE)
+                                                   generation_mode='continuous_take')]}, PROFILE, source_shot_limit=None)
 
     def test_split_continuation_requires_and_uses_a_distinct_first_frame(self):
-        data = {'items': [shot(1, duration=35000, split_points_ms=[25000])]}
+        data = {'items': [shot(1, duration=24000, split_points_ms=[12000])]}
+        profile = dict(PROFILE, max_duration_ms=12000)
         with self.assertRaisesRegex(FlowError, 'split_states'):
-            build_production_plan(data, PROFILE)
-        data['items'][0]['split_states'] = {'25000': 'hand has stopped above the phone'}
-        plan = build_production_plan(data, PROFILE)
+            build_production_plan(data, profile)
+        data['items'][0]['split_states'] = {'12000': 'hand has stopped above the phone'}
+        plan = build_production_plan(data, profile)
         self.assertEqual(len(plan['segments']), 2)
         self.assertEqual(len(plan['boards']), 2)
         self.assertEqual(plan['boards'][0]['panels'][0]['source_time_ms'], 0)
         self.assertEqual(plan['boards'][1]['panels'][0]['composition'], 'hand has stopped above the phone')
-        self.assertEqual(validate_production_plan(plan, data, PROFILE), plan)
+        self.assertEqual(validate_production_plan(plan, data, profile), plan)
         plan['boards'][1]['panels'][0]['composition'] = 'start 1'
         with self.assertRaisesRegex(FlowError, 'actual start state'):
-            validate_production_plan(plan, data, PROFILE)
+            validate_production_plan(plan, data, profile)
 
     def test_keep_exchange_together_and_avoid_short_tail(self):
         data = {'items': [shot(1, 12000), shot(2, 11000, continuity_group='question'),

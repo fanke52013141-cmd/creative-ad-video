@@ -14,6 +14,19 @@ def require(condition, message):
         raise FlowError(message)
 
 
+SOURCE_SHOT_MAX_DURATION_MS = 30_000
+
+
+def check_source_shot_duration(duration_ms, shot_id, *, limit=SOURCE_SHOT_MAX_DURATION_MS):
+    """A source shot is not a scene, rendered segment, or model request."""
+    require(type(duration_ms) is int and duration_ms > 0,
+            f'{shot_id}: positive integer duration_ms required')
+    if limit is not None:
+        require(duration_ms <= limit,
+                f'{shot_id}: source shot duration_ms {duration_ms} exceeds the {limit} ms maximum; '
+                'shorten it or author separate source shots')
+
+
 def text(value):
     return isinstance(value, str) and bool(value.strip())
 

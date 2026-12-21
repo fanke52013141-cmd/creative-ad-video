@@ -46,10 +46,10 @@ class TransitionRoutingTests(unittest.TestCase):
                     validate_production_plan(tampered, data, PROFILE)
 
     def test_source_continuation_is_not_an_extra_editorial_boundary(self):
-        data = {'items': [shot(1, 35000, split_points_ms=[25000],
-                                  split_states={'25000': '重新取仍未落地的马蹄'}), shot(2)],
+        data = {'items': [shot(1, 22000, split_points_ms=[12000],
+                                  split_states={'12000': '重新取仍未落地的马蹄'}), shot(2)],
                 'transition_edges': [edge(method='dissolve')]}
-        plan = build_production_plan(data, PROFILE)
+        plan = build_production_plan(data, dict(PROFILE, max_duration_ms=12000))
         self.assertEqual(3, len(plan['segments']))
         self.assertEqual([], plan['segments'][0]['transition_handles'])
         route, = plan['transition_routes']

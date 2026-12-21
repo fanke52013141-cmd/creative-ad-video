@@ -95,6 +95,11 @@ def _build_worker_prompt(run_path: Path, packet: dict) -> str:
             '严禁手写 receipt.json，严禁修改 checkpoint.json，严禁在工作目录留存多余文件。'
         )
 
+    repair = packet.get('repair_feedback') or {}
+    repair_note = ''
+    if repair.get('source') == 'user':
+        repair_note = '按任务包 repair_feedback 中的用户修改意见修订；previous 只供和上一版对照，不替代当前锁定输入。只修改本次指定范围。'
+
     if packet.get('artifact_type') == 'media_item' and packet.get('fanout', {}).get('target_file'):
         item = packet['fanout']['item']
         size = packet['fanout']['size']
@@ -104,10 +109,19 @@ def _build_worker_prompt(run_path: Path, packet: dict) -> str:
             lines = '; '.join(f"{r['reference_key']}({r['role']})={r['absolute_path']}" for r in refs)
             ref_text = f'必须将以下已审参考图作为视觉参考传入生图工具以保证人物/道具/场景一致：{lines}。'
         prep_cmd = f'python -m video_flow prepare-media "{run_path}" {task_id} --source "<生成的原图路径>" --prompt "<完整中文生图提示词>"'
+        bind_guard = ''
+        if packet.get('production', {}).get('production', {}).get('media_mode') == 'hybrid':
+            bind_cmd = f'python -m video_flow bind "{run_path}" {task_id} <YOUR_REAL_SUBAGENT_ID>'
+            bind_guard = (
+                f'调用任何生图工具以前，必须以你实际获得的真实子 Agent ID 执行 `{bind_cmd}`，用实际 ID 替换占位符。'
+                '只有绑定成功才能开始生图；ID 不明、已绑定或任务已过期就停止并返回，不要再请求生图。'
+            )
         return (
             f'你是独立视觉生成子 Agent（角色：{role}，阶段：{stage}，条目：{item}，目标画幅：{size}）。'
             f'仅读取任务包 {packet_path} 与锁定技能 {skill_path}。一任务只生成一张图，严禁拼图或多镜合并。'
             f'{ref_text}'
+            f'{repair_note}'
+            f'{bind_guard}'
             f'调用 Codex 原生生图能力出图并自行目检确认构图、角色特征、朝向与起态无硬伤后，直接运行：`{prep_cmd}` 完成画幅归一化、candidate.json 写入与自检，确认输出 "status": "ok" 后返回。'
             '严禁手写 receipt.json 或修改 checkpoint.json。'
         )
@@ -115,13 +129,14 @@ def _build_worker_prompt(run_path: Path, packet: dict) -> str:
     return (
         f'你是独立创作子 Agent（角色：{role}，阶段：{stage}）。'
         f'仅读取任务包 {packet_path} 与锁定技能 {skill_path}（如遇详细字段规范可参考 docs/contracts-v02.md）。'
+        f'{repair_note}'
         f'严格复制并填写模板 {template_path} 中的所有占位字段，保存到 {cand_path}。'
         f'写完后必须执行 `{verify_cmd}` 直到返回 "status": "ok" 才可结束。'
         '严禁手写 receipt.json，严禁修改 checkpoint.json，严禁在工作目录留存多余文件。'
     )
 
 
-def _format_task_card(run_path: Path, packet: dict, *, media_mode=None) -> dict:
+def _format_task_card(run_path: Path, packet: dict, *, allow_local_import=False) -> dict:
     task_id = packet['task_id']
     stage = packet['stage']
     item = packet.get('fanout', {}).get('item')
@@ -141,10 +156,11 @@ def _format_task_card(run_path: Path, packet: dict, *, media_mode=None) -> dict:
         },
         'complete_command_after_finish': f'python -m video_flow complete "{run_path}" {task_id} --agent-id <ACTUAL_SUBAGENT_ID>',
     }
-    if packet.get('artifact_type') == 'media_item' and item and media_mode in ('hybrid', 'import'):
+    if allow_local_import:
         card['optional_import_instead'] = (
             f'python -m video_flow import-media "{run_path}" --stage {stage} --reference-key {item} --file "<LOCAL_IMAGE>"'
         )
+        card['media_source_choice'] = '有对应本地图就先执行 optional_import_instead（该项不再 spawn/complete）；否则只走生图。必须在启动该项子 Agent 前二选一。'
     return card
 
 
@@ -326,7 +342,7 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
             'validation': val,
             'forbidden_now': [
                 '严禁宣称外部视频已生成或已验证',
-                '导出 Seedance 2.5 包后必须运行 verify-package',
+                '导出任何目标的制作包后必须运行 verify-package；本地通过不等于平台已验',
             ],
             'package_commands': {
                 'seedance25': f'python -m video_flow package "{run_path}" --format external-production --target seedance25 --out "{run_path.parent / (run_path.name + "-seedance25")}"',
@@ -371,12 +387,14 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
         }
 
     if action == 'wait_in_flight':
+        from .imports import can_offer_import_choice
         state = read(run_path / 'checkpoint.json')
         cards = []
         for item in guide['in_flight']:
             t = state['tasks'][item['task_id']]
             pkt = read(run_path / t['path'])
-            cards.append(_format_task_card(run_path, pkt, media_mode=media_mode))
+            card = _format_task_card(run_path, pkt, allow_local_import=can_offer_import_choice(run_path, t, pkt))
+            cards.append(dict(card, status=t['status'], agent_id=t.get('agent_id')))
         return {
             'directive': 'WAIT_OR_COMPLETE_IN_FLIGHT',
             'stop_for_user': False,
@@ -385,10 +403,10 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
             'in_flight_tasks': cards,
             'forbidden_now': [
                 '严禁重复派发已在途的同一阶段/条目',
-                '若子 Agent 尚未启动请直接使用上方 spawn_args 启动；若已完成请直接执行 complete_command_after_finish',
+                '若子 Agent 尚未启动，按媒体卡片先选导入或按 spawn_args 启动；已启动不得另选导入，完成后执行 complete_command_after_finish',
                 '严禁主 Agent 自己顶替子 Agent 编写 candidate.json',
             ],
-            'next_step_after_complete': '本批任务全部 complete 后，立即再次执行 `python -m video_flow drive`',
+            'next_step_after_complete': '本批任务全部导入或 complete 后，立即再次执行 `python -m video_flow drive`',
         }
 
     if action == 'blocked':
@@ -422,10 +440,15 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
             if entry.get('executor') == 'import_only':
                 import_only.append(entry)
                 continue
-            packet = engine.dispatch(run_path, entry['stage'], entry.get('item'))
+            allow_local_import = media_mode == 'hybrid' and entry.get('executor') == 'codex_image_or_import'
+            if allow_local_import:
+                from .imports import reserve_media_choice
+                packet = reserve_media_choice(run_path, entry['stage'], entry['item'])
+            else:
+                packet = engine.dispatch(run_path, entry['stage'], entry.get('item'))
             label = f"{entry['stage']}/{entry['item']}" if entry.get('item') else entry['stage']
             auto_actions.append(f"dispatched {label} -> {packet['task_id']}")
-            spawn_cards.append(_format_task_card(run_path, packet, media_mode=media_mode))
+            spawn_cards.append(_format_task_card(run_path, packet, allow_local_import=allow_local_import))
 
         if not spawn_cards and import_only:
             return {
@@ -454,6 +477,8 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
             forbidden.append('评审子 Agent 必须使用与本 run 全部作者不同的全新 agent_id')
         if has_media:
             forbidden.append('一任务一图，禁止合并多个资产或首帧到一张图；主 Agent 禁止直接生图')
+        if any('optional_import_instead' in c for c in spawn_cards):
+            forbidden.append('媒体卡片必须在启动前选择导入或生图，不能双走；导入成功后该项无需 spawn 或 complete')
 
         return {
             'directive': 'SPAWN_SUBAGENTS',
@@ -462,7 +487,7 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
             'auto_actions_performed': auto_actions,
             'tasks': spawn_cards,
             'forbidden_now': forbidden,
-            'next_step_after_complete': '全部本批任务执行完 complete_command_after_finish 后，立即再次执行 `python -m video_flow drive`',
+            'next_step_after_complete': '本批各项导入或执行完 complete_command_after_finish 后，立即再次执行 `python -m video_flow drive`',
         }
 
     return {

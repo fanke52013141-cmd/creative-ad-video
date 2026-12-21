@@ -80,7 +80,7 @@ stages:
     skill: production-review
     role: reviewer
     artifact_type: review
-    inputs: [brief, storyboard, edit_sound]
+    inputs: [brief, story, storyboard, edit_sound]
     depends_on: [edit_sound]
     reviews: edit_sound
     dynamic_criteria: [voice_identity, sync_and_bridges]
@@ -128,7 +128,7 @@ stages:
     skill: production-plan
     role: production-planner
     artifact_type: production_plan
-    inputs: [brief, style, storyboard, assets, edit_sound]
+    inputs: [brief, story, style, storyboard, assets, edit_sound]
     depends_on: [assets_review, edit_sound_review]
   - id: production_plan_review
     production_only: true
@@ -190,7 +190,7 @@ stages:
         edit_sound: {by: shot_id}
         board_media: {by: board_for_shot}
     production:
-      inputs: [brief, style, storyboard, assets, asset_media, board_media, edit_sound, production_plan]
+      inputs: [brief, story, style, storyboard, assets, asset_media, board_media, edit_sound, production_plan]
       depends_on: [board_media_review, asset_media_review, production_plan_review, edit_sound_review]
       fanout:
         source: production_plan

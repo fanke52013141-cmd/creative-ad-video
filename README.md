@@ -8,7 +8,8 @@
 - **零阻力建单 + 子 Agent 刚性填空模板**：`init-brief` 一行参数建单；每个任务自动生成 `tasks/<TASK_ID>.template.json`（预填 `task_id`、`frame_rule_scope`、`asset_bindings`、`timeline`、`target_sha256`、`coverage` 与媒体评审 `observations` 骨架），配合 `verify-candidate` 与 `complete` 一步收口，消灭手抄哈希与字段幻觉。
 - **Codex 原生生图 + 本地导入混合模式（`--mode codex`）**：内置 [production.codex.yaml](config/production.codex.yaml) 与 [codex-image.yaml](config/providers/codex-image.yaml)（`hybrid` 混合模式 + `image_fit: cover` 自动无损画幅适配）；支持 `import-media` 导入现成定妆照/产品图与 `prepare-media` 自动处理 Codex 生图混用；`board_media` 自动透传 `reference_images` 绝对路径保障人物与道具一致性。
 - **通用视频路线 + 连载复用**：[routes.yaml](config/routes.yaml) 在保留写实广告（`script-ad`）与写实短片（`script-shortfilm`）高阶专业包的同时，新增 `script-general` 通用编剧路由，支持动漫、3D、插画、国风、赛博、粘土、纪实等多种视觉风格及连载单集、知识科普、产品展示；连载续集可用 `inherit-assets` 一键复用上集已审资产图。
-- **可视化审片看板 + 多目标资产包**：随时通过 `preview` 生成 `review_board.html`；同一套上游创作 IR 支持 `--target` 导出 `seedance25`（默认，可 `verify-package` 复验）、`universal`（平台无关通用资产包 + 便携式 `00_审片看板.html`）或 `kling`（可灵交接包）。
+- **可视化审片看板 + 多目标资产包**：按切片查看起态、缺图和评审证据；`seedance25`、`universal`、`kling` 三种导出均能使用 `verify-package` 本地复验。外部平台绑定和生成须另验。
+- **新版制作约束**：单个源镜最多 30 秒，整片时长另计；新 Codex 项目按切点分发首帧规则，并校验锁定对白和关键声音。旧运行继续使用原快照。见[本次发布说明](docs/2026-12-21-release-notes.md)。
 
 ## 快速开始（Codex 强驱动循环）
 

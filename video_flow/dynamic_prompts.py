@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 from .contracts import require, text
+from . import delivery_cues
 
 _TAG = re.compile(r'[@＠]|\{\{|\}\}|[\r\n]|\[说话人[：:]|【|】')
 _CUT = re.compile(r'硬切|直切|跳切|叠化|溶解|遮挡|匹配切|甩镜|闪切|淡入|淡出|切至|切到|转场至|划像|划变|擦除|切换至|cut\b|dissolve|wipe', re.I)
@@ -89,6 +90,7 @@ def render_dynamic(candidate, segment, references, mode):
     require(not continuous or len(spans) == 1, 'a continuous take must be one shot')
     body = []
     authored_edges = 'transition_edges' in segment
+    cues = segment.get('locked_cues')
     for row, planned in zip(timeline, segment['timeline']):
         require(isinstance(row, dict) and all(row.get(k) == planned.get(k) for k in
                 ('local_start_ms', 'local_end_ms', 'span_id', 'padding_id')), 'timeline differs from production plan')
@@ -101,6 +103,8 @@ def render_dynamic(candidate, segment, references, mode):
         frame = references[i]
         action = _inline(row.get('action'), 'action')
         motion = _inline(row.get('camera'), 'camera')
+        suffix = delivery_cues.native_suffix(cues, planned['span_id']) if cues is not None else ''
+        require(cues is None or delivery_cues.SOUND_TAG not in action, 'locked native sound is compiled automatically')
         require(text(row.get('sound')), 'sound review note required')
         framing = _inline(frame.get('shot_size'), 'shot_size')
         position = _inline(frame.get('camera_position'), 'camera_position')
@@ -122,18 +126,23 @@ def render_dynamic(candidate, segment, references, mode):
                 require(no_authored_cut(ending.removeprefix('收尾动作：')), 'post handoff cannot issue a generation cut')
             require(no_authored_cut(prefix.removeprefix('接镜：').removeprefix('开场承接：')),
                     'incoming shot cue cannot issue a second cut')
-            action = prefix + action
+            action = prefix + action + suffix
             if ending:
                 action += ('' if action.endswith(('。', '！', '？', '”', '…', '!', '?', '.')) else '。') + ending
         elif i+1 < len(spans) and spans[i]['shot_id'] != spans[i+1]['shot_id']:
             transition = _inline(transition, 'transition')
             has_cue = motivated_edit(transition) if strict else _CUT.search(transition) and len(transition) > 2
             require(has_cue, 'transition needs a cue and cut type')
+            action += suffix
             action += ('' if action.endswith(('。', '！', '？', '”', '…', '!', '?', '.')) else '。') + transition
         else:
             require(not transition, 'unexpected cut after final shot or within one take')
+            if not authored_edges:
+                action += suffix
         body.append(title + action)
     prompt = '\n'.join(header) + '\n\n' + '\n'.join(body) + '\n'
+    if cues is not None:
+        delivery_cues.check_prompt(prompt, segment, cues)
     require('prompt' not in candidate or candidate['prompt'] == prompt,
             'rendered prompt differs from structured candidate')
     return dict(candidate, prompt_style='dynamic', prompt=prompt, storyboard_declarations=declarations,

@@ -63,9 +63,14 @@ def _v02_storyboard_template(packet):
     production = packet.get('production', {}).get('production', {})
     dynamic = production.get('prompt_style') == 'dynamic'
     scoped = production.get('frame_contract') == 'scoped_v1'
+    source_shot_limit = production.get('source_shot_max_duration_ms')
     scenes = story.get('items', [])
     items = []
     for idx, sc in enumerate(scenes, 1):
+        duration = sc.get('duration_ms', 4000)
+        # A long scene needs authored shots, not a misleading capped duration.
+        if source_shot_limit is not None and duration > source_shot_limit:
+            duration = None
         shot = {
             'id': f'S{idx:03d}',
             'order': idx,
@@ -74,7 +79,7 @@ def _v02_storyboard_template(packet):
             'action': '<必填: 本镜可见动作过程>',
             'start_state': '<必填: t=0 画面起始状态>',
             'end_state': '<必填: 镜头结束状态>',
-            'duration_ms': sc.get('duration_ms', 4000),
+            'duration_ms': duration,
             'shot_size': '<必填: 景别，如中景/近景/特写>',
             'camera_position': '<必填: 机位，如平视/低角度/侧面>',
             'primary_camera_motion': '<必填: 主运镜，如固定/轻推/跟移>',
@@ -102,8 +107,10 @@ def _v02_storyboard_template(packet):
     }
     if scoped:
         tpl['frame_rule_scope'] = {
-            'brief': {str(i): 'all' for i in range(len(brief.get('constraints', [])))},
-            'style': {row['id']: 'all' for row in style.get('items', [])},
+            # Null is an intentional non-submittable template value. Explicitly
+            # choose all, [shot IDs], {shot ID: [source-start ms]}, or [].
+            'brief': {str(i): None for i in range(len(brief.get('constraints', [])))},
+            'style': {row['id']: None for row in style.get('items', [])},
         }
     if dynamic:
         tpl['transition_edges'] = []

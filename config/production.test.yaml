@@ -6,6 +6,8 @@ platform_profile: platforms/synthetic.yaml
 provider_profile: providers/mock.yaml
 board_max_panels: 4
 target_segment_duration_ms: 6000
+# Editorial single-shot limit, independent of model request capabilities.
+source_shot_max_duration_ms: 30000
 max_concurrent_media: 1
 repair_limit: 2
 delivery:
