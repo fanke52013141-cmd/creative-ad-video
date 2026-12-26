@@ -72,3 +72,7 @@ v0.2 的正式字段见 docs/contracts-v02.md 和 video_flow/schemas/v02/storybo
 维护本 Skill 时，在仓库根目录执行 `python video_flow/skills/storyboard-direction/scripts/validate_package.py` 检查合成案例的契约和故障注入，如需全库专题深度审计，再执行 `python scripts/audit_video_skills.py` 检查链接与字数；旧专题缺参考资料或未达到 1 万字都可能导致失败，此审计不是本次行为验证或部署门槛。用 [评估](evaluation/README.md) 的锚点记录字段级证据；机械成功不能构成创作验收。正式创作时只按需读取评估资料，不照抄案例。
 
 动态契约允许在开场可见的绑定上指定 `first_frame_view`（使用该资产已批准的 view 值）。例如相机见手机背壳时指定 `back`，不传屏幕正面；整个手机在后半镜才进入画面则设 `visible_in_first_frame: false`。把说话、翻转、举给别人看等后续动作留给视频阶段，不写入首帧状态。
+
+## 创作流程 v2
+
+同一时空的连贯动作保持 continuity_group 一致。高精度产品特写可设 high_detail 为 true。逐镜写明左右手、道具状态、运动方向和视线，检查上一镜结束与下一镜起态。

@@ -34,3 +34,28 @@ metadata:
 ## 状态
 
 基础执行版本0.1.0；尚未完成一万字专业知识包和大规模行为评估。适用当前首版前期文本流程。
+
+## 多角色独立审核协议（v1）
+
+当协调器提供 `script_review_packet` 时，必须只审任务包中的 `inputs`，以全新上下文完成对应的单一角色。不得读取其他角色报告、主 Agent 的创意解释或不在任务包内的文件。
+
+- `audience` 只读剧本。先复述自己理解的故事、主角目标、产品或主题、记忆点、没看懂处和可能划走处。它不知道 Brief 是刻意设计，用于检测传播歧义。
+- `script_doctor` 审因果、人物动机、删场损失和叙事效率。
+- `strategy` 仅在任务包给出广告 Brief 时审 Attention、Branding、Connection、Direction。检查产品移除后是否仍完全成立，产品事实不得扩大。
+- `director` 审可视化、生成可执行性和时长。不能把未写明的创作意图当成观众已经理解。
+
+每个发现必须写 `location`、`severity`、`observation`、`evidence`、`repair_goal` 和 `acceptance`。P0 或 P1、任一标准低于 3 分都会阻断剧本门禁。意见只定义可观察的修复目标，不能重写整段正文。四个角色报告必须使用不同的 `reviewer_id`，再由 `review_flow aggregate` 汇总。
+
+创建隔离任务包：
+
+```powershell
+python -m video_flow.review_flow plan --story story.json --brief brief.json --route route.json --out review-packets
+```
+
+汇总结果会提供 `gate.reopen_stage: story` 和 `repair_brief`，仅返修被证据指向的剧本内容：
+
+```powershell
+python -m video_flow.review_flow aggregate --plan review-packets/review-plan.json `
+  --review audience=audience.json --review script_doctor=doctor.json `
+  --review strategy=strategy.json --review director=director.json --out review-bundle.json
+```

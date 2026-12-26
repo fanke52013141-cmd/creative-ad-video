@@ -108,6 +108,8 @@ def _build_worker_prompt(run_path: Path, packet: dict) -> str:
         if refs:
             lines = '; '.join(f"{r['reference_key']}({r['role']})={r['absolute_path']}" for r in refs)
             ref_text = f'必须将以下已审参考图作为视觉参考传入生图工具以保证人物/道具/场景一致：{lines}。'
+        if packet.get('edit_source'):
+            repair_note += f"直接编辑原分镜 {packet['edit_source']['absolute_path']}，按 repair_feedback 修改指定区域，保留其他内容。"
         prep_cmd = f'python -m video_flow prepare-media "{run_path}" {task_id} --source "<生成的原图路径>" --prompt "<完整中文生图提示词>"'
         bind_guard = ''
         if packet.get('production', {}).get('production', {}).get('media_mode') == 'hybrid':
@@ -156,6 +158,14 @@ def _format_task_card(run_path: Path, packet: dict, *, allow_local_import=False)
         },
         'complete_command_after_finish': f'python -m video_flow complete "{run_path}" {task_id} --agent-id <ACTUAL_SUBAGENT_ID>',
     }
+    if packet.get('style_pending'):
+        card['spawn_args']['prompt'] += ' 未定美术风格，brief.style 只是编剧路由占位，严禁以此锁定视觉方案。'
+    if packet.get('concept'):
+        card['spawn_args']['prompt'] += ' 按已选 concept 展开，保留已确认的核心概念和结尾。'
+    if packet.get('style_lock'):
+        card['spawn_args']['prompt'] += ' 严格遵循 style_lock 和用户调整。风格图仅继承视觉特征，不继承身份。'
+    if packet.get('review_bundle'):
+        card['spawn_args']['prompt'] += ' 汇总 review_bundle，对照盲审复述与需求；存在阻塞时必须 revise，并写明场次、证据与验收条件。'
     if allow_local_import:
         card['optional_import_instead'] = (
             f'python -m video_flow import-media "{run_path}" --stage {stage} --reference-key {item} --file "<LOCAL_IMAGE>"'
@@ -179,14 +189,14 @@ def _collect_brief_directive() -> dict:
             'required_fields_to_confirm': [
                 'title（项目名称）及核心创意（如有现成剧本文件路径可一起提供）',
                 'goal（brand / conversion / art / entertainment / public / knowledge）与 narrative_form（standalone / serial / documentary / display）',
-                'style（realism / anime / 3d / illustration / ink_wash / stylized / cyberpunk / claymation / documentary）',
+                '可选风格，留空将在剧本确认后生成五套样片。可用 --style-text 或 --style-reference，风格类别 style（realism / anime / 3d / illustration / ink_wash / stylized / cyberpunk / claymation / documentary）',
                 'distribution（horizontal 横屏 / vertical 竖屏）与 duration_seconds（总秒数，如 24 或 30）',
                 'constraints（硬性约束/禁区）及是否有自带的参考图片（人物/产品/场景）',
             ],
         },
         'next_command_after_user_confirms': (
             'python -m video_flow init-brief ../video-flow-runs/<project-slug> '
-            '--title "<标题>" --goal <goal> --form <narrative_form> --style <style> '
+            '--title "<标题>" --goal <goal> --form <narrative_form> [--style <style>] '
             '--distribution <horizontal|vertical> --duration <秒数> '
             '--constraint "<硬性约束1>" --mode codex'
         ),
@@ -199,7 +209,7 @@ def init_brief(
     title,
     goal,
     form,
-    style,
+    style=None, style_text=None, style_references=None, creative_flow=False, explore_ideas=False,
     distribution,
     duration,
     episodes=1,
@@ -215,6 +225,14 @@ def init_brief(
     """Create brief.json from CLI flags, initialize the run atomically, and set it as active."""
     from . import engine
     base = Path(root).resolve() if root is not None else engine.ROOT
+    creative_flow = creative_flow and mode == 'codex'
+    require(not explore_ideas or (creative_flow and not story_file), 'concept exploration requires new Codex story')
+    if creative_flow:
+        from .style_flow import check_image
+        for source in style_references or []:
+            check_image(Path(source))
+    else:
+        require(not style_text and not style_references, 'style inputs require Codex creative flow')
     parsed_facts = []
     for raw in (facts or []):
         if '::' in raw:
@@ -234,6 +252,9 @@ def init_brief(
         'constraints': list(constraints or ['遵循用户已确认创意，不虚构未授权事实']),
         'facts': parsed_facts,
     }
+    if creative_flow:
+        brief.update(creative_flow_version=2, explore_ideas=explore_ideas, style=style or 'realism',
+                     style_pending=not (style or style_text or style_references))
     brief_check(brief)
     if mode == 'codex':
         media, config = True, production_config or str(base / 'config/production.codex.yaml')
@@ -248,6 +269,9 @@ def init_brief(
     created = engine.initialize(run, brief, approval=approval, root=base, media=media,
                                 production_config=config, preset=preset)
     run_path = Path(created['run'])
+    if creative_flow:
+        from .style_flow import initialize_style
+        initialize_style(run_path, style_text=style_text or style, reference_images=style_references)
     story_import = None
     if story_file:
         story_import = engine.import_input(run_path, 'story', story_file)
@@ -331,9 +355,30 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
         guide = engine.next_tasks(run_path, limit=limit)
 
     action = guide['action']
+    creative = engine.creative_enabled(run_path, state)
+    if creative and action == 'dispatch' and auto_dispatch:
+        stages = {d['stage'] for d in guide['dispatchable']}
+        if 'story' in stages and engine.artifact(run_path, state, 'brief').get('explore_ideas') and 'concept' not in state['artifacts']:
+            from .concepts import directive
+            return directive(run_path, limit)
+        if 'story_review' in stages:
+            from .creative import review_directive
+            directive = review_directive(run_path, state, limit)
+            if directive:
+                return directive
+        if 'style' in stages and 'style_lock' not in state['artifacts']:
+            from .style_flow import style_directive
+            result = style_directive(run_path, state)
+            result['active_run'] = str(run_path)
+            if 'preview_tasks' in result:
+                result['preview_tasks'] = result['preview_tasks'][:guide['max_concurrent_media']]
+            return result
 
     if action == 'ready_to_package':
         val = engine.validate(run_path, scope='delivery')
+        if creative:
+            from .creative_report import render
+            val['project_index'] = render(run_path, engine.preview(run_path)['preview_html'])
         return {
             'directive': 'READY_TO_PACKAGE',
             'stop_for_user': False,
@@ -355,8 +400,13 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
     if action == 'awaiting_approval':
         prev = engine.preview(run_path)
         auto_actions.append(f"generated visual review board: {prev['preview_html']}")
+        if creative:
+            from .creative_report import render
+            prev['project_index'] = render(run_path, prev['preview_html'])
         gates = []
         for g in guide['awaiting_approval']:
+            if creative and g['reviews'] == 'board_media':
+                g = dict(g, edit_one=f'python -m video_flow invalidate "{run_path}" board_media --item <SB编号> --reason "<画面修改意见>"')
             gates.append({
                 **g,
                 'preview_html': prev['preview_html'],
@@ -371,6 +421,7 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
             'auto_actions_performed': auto_actions,
             'preview_html': prev['preview_html'],
             'awaiting_approval': gates,
+            **({'project_index':prev['project_index']} if creative else {}),
             'forbidden_now': [
                 '必须立即停止所有工具调用并回复用户，等待用户明确决定',
                 '严禁自动调用 approve 或替用户编造批准理由',
@@ -395,6 +446,9 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
             pkt = read(run_path / t['path'])
             card = _format_task_card(run_path, pkt, allow_local_import=can_offer_import_choice(run_path, t, pkt))
             cards.append(dict(card, status=t['status'], agent_id=t.get('agent_id')))
+        if creative:
+            from .creative import combine_cards
+            cards = combine_cards(run_path, cards)
         return {
             'directive': 'WAIT_OR_COMPLETE_IN_FLIGHT',
             'stop_for_user': False,
@@ -450,6 +504,9 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
             auto_actions.append(f"dispatched {label} -> {packet['task_id']}")
             spawn_cards.append(_format_task_card(run_path, packet, allow_local_import=allow_local_import))
 
+        if creative:
+            from .creative import combine_cards
+            spawn_cards = combine_cards(run_path, spawn_cards)
         if not spawn_cards and import_only:
             return {
                 'directive': 'STOP_FOR_LOCAL_MEDIA_IMPORT',
@@ -476,7 +533,7 @@ def drive(run=None, *, new=False, use=None, limit=None, auto_dispatch=True, root
         if has_review:
             forbidden.append('评审子 Agent 必须使用与本 run 全部作者不同的全新 agent_id')
         if has_media:
-            forbidden.append('一任务一图，禁止合并多个资产或首帧到一张图；主 Agent 禁止直接生图')
+            forbidden.append('仅 native_quad 任务允许四格合图，其他任务严格单图；主 Agent 禁止直接生图')
         if any('optional_import_instead' in c for c in spawn_cards):
             forbidden.append('媒体卡片必须在启动前选择导入或生图，不能双走；导入成功后该项无需 spawn 或 complete')
 

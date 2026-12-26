@@ -1,6 +1,6 @@
 ---
 name: art-direction
-description: 当Video Flow指定art-direction任务时，以视觉开发总监方法制定写实风格圣经并产出结构化候选；不执行未授权的后续阶段。
+description: 当Video Flow指定art-direction任务时，以视觉开发总监方法制定视觉风格规范并产出结构化候选；不执行未授权的后续阶段。
 metadata:
   version: "0.2.0"
   provenance:
@@ -8,7 +8,7 @@ metadata:
     note: "保留本仓库 style 候选契约；方法论与验收吸收视觉开发总监知识包（references/ 与 evaluation/）"
 ---
 
-# 写实艺术指导（视觉开发总监方法）
+# 艺术指导（视觉开发总监方法）
 
 ## 动态制作优先规则
 
@@ -19,7 +19,7 @@ metadata:
 
 ## 输出契约（本仓库，不可更改）
 
-输出type=style，items分别定义构图/空间、光线、色彩、材质、镜头行为、角色外观、声音质感七轴。每item有id、axis、rule、story_reason，均为非空字符串；结构化账本（逐场scene_map、光账本、声账本、次序锁）放附加字段。当前只支持realism；不得把写实默认为低饱和、手持或暗画面。
+输出type=style，items分别定义构图/空间、光线、色彩、材质、镜头行为、角色外观、声音质感七轴。每item有id、axis、rule、story_reason，均为非空字符串；结构化账本（逐场scene_map、光账本、声账本、次序锁）放附加字段。无 style_lock 的旧项目沿用原规范。不得把写实默认为低饱和、手持或暗画面。
 
 ## 方法
 
@@ -36,3 +36,9 @@ metadata:
 ## 状态
 
 0.2.0：吸收视觉开发总监知识包（约1万字方法与验收）后的第一版；跨轴次序自查条款来自两次真实试用教训。行为评估待第三次试用验证。
+
+## 创作流程 v2
+
+任务出现 style_lock 时，以用户确认样片、positive_prompt、negative_prompt 和 adjustments 为准。
+brief.style 仅为初始编剧路由，不能覆盖锁定的非写实风格。提炼七轴规则时区分全局材质和局部剧情变化。
+图像默认仅作色彩、光影、笔触、构图参考，不能擅自继承角色身份、商标或场景。用户明确的文字修正优先。

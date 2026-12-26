@@ -25,3 +25,14 @@ metadata:
    - `STOP_BLOCKED` / `STOP_FOR_LOCAL_MEDIA_IMPORT` / `FIX_PREFLIGHT` / `PROTOCOL_VIOLATION`（`stop_for_user: true`）：立刻停手，如实向用户汇报阻塞或违规项，按指示处理后再跑 `drive`。
    - `READY_TO_PACKAGE`：按用户需要的目标格式（`seedance25` / `universal` / `kling`）运行 `package_commands` 中对应命令；每个导出的目标包都必须运行 `verify-package`；本地通过不代表已绑定或上传外部平台。
 3. **诚实边界**：汇报必须分开列出“机械校验”“实图目检”“外部视频生成状态（未执行/未验证）”；绝不把模板生成或合成单测说成真实创意/画面验收。
+
+## 新版 Codex 建单
+
+使用新版时仍以 drive 返回的任务卡为准。所有并行任务先记录任务编号、实际子 Agent ID 和输出路径，重复查询未完成任务时先检查已启动列表，不重复生成。同批子任务可并行生成，涉及 checkpoint 的收口命令由主 Agent 逐条执行。
+
+- 开放式创意可在 init-brief 加 --explore-ideas。concept 卡片只写指定 JSON，全部完成后重跑 drive。STOP_FOR_CONCEPT_SELECTION 须等待用户选定，再执行 select_command。
+- script_panel 卡片只传单个角色包。必须用独立子 Agent，原样传 spawn_args.prompt。用 complete_command_after_finish 中的 record 命令逐项登记真实 ID。正式 story_review 再综合判断。
+- STYLE_ANALYSIS_REQUIRED 和 STYLE_PROPOSALS_REQUIRED 使用顶层 spawn_args，子 Agent 完成指定提交命令后再跑 drive。STYLE_PREVIEW_REQUIRED 或 STYLE_PREVIEWS_REQUIRED 按 preview_tasks 并行生成真实样片，主 Agent 收到文件后逐一执行每张卡片的 complete_command_after_finish。不可把失败的样片当作候选。
+- STOP_FOR_STYLE_SELECTION 必须展示 style_selection_html 和选择理由，等待用户确认后执行 lock_command。要求调整则在命令末尾加 --adjustments 和用户原话，先出调整版再请用户选定。没有风格时不得代选。已选样片与风格图只约束视觉表达。
+- native_quad 批次只启动一个图片子 Agent。使用一个真实 ID 原子绑定四项，生成一张四宫格后通过 prepare 拆分自检，再由主 Agent 用 finish 提交。仅当未启动且需要本地导入或逐帧生成时才选择 single_frame_fallback，绝不能两种方式都执行。
+- 单镜画面修改用 edit_one 指令，按锁定原图直接编辑。涉及镜头设计或动作逻辑的改动应重开 storyboard。展示 project_index 供用户检查评审依据、样片和分镜。

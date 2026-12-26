@@ -67,7 +67,18 @@ def main():
     ib.add_argument('--title', required=True)
     ib.add_argument('--goal', required=True, choices=['brand', 'conversion', 'art', 'entertainment', 'public', 'knowledge'])
     ib.add_argument('--form', required=True, choices=['standalone', 'serial', 'documentary', 'display'])
-    ib.add_argument('--style', required=True)
+    ib.add_argument('--explore-ideas', action='store_true', help='request three independent creative directions')
+    concept = sub.add_parser('concept-select')
+    concept.add_argument('run', type=Path)
+    concept.add_argument('selection', choices=('story','visual','subject'))
+    ib.add_argument('--style', default=None,
+                    help='visual family for route selection; defaults to realism in creative-flow mode')
+    ib.add_argument('--style-text', default=None,
+                    help='user-approved free-form visual style to extract and lock')
+    ib.add_argument('--style-reference', action='append', default=None,
+                    help='style reference image path (repeatable, style only unless explicitly bound later)')
+    ib.add_argument('--legacy-flow', action='store_true',
+                    help='disable the v2 style intake/preview/lock flow for this run')
     ib.add_argument('--distribution', required=True, choices=['horizontal', 'vertical'])
     ib.add_argument('--duration', required=True, type=float)
     ib.add_argument('--episodes', type=int, default=1)
@@ -78,6 +89,25 @@ def main():
     ib.add_argument('--approval', choices=['key_decisions', 'automatic'], default='key_decisions')
     ib.add_argument('--production-config', default=None)
     ib.add_argument('--preset', choices=['strict', 'standard'], default=None)
+
+    style_intake = sub.add_parser('style-intake', help='replace v2 style intake before analysis')
+    style_intake.add_argument('run')
+    style_intake.add_argument('--style-text', default=None)
+    style_intake.add_argument('--reference', action='append', default=None)
+    style_analysis = sub.add_parser('style-submit-analysis', help='submit art-director style analysis JSON')
+    style_analysis.add_argument('run')
+    style_analysis.add_argument('--file', required=True)
+    style_proposals = sub.add_parser('style-submit-proposals', help='submit five style proposals JSON')
+    style_proposals.add_argument('run')
+    style_proposals.add_argument('--file', required=True)
+    style_preview = sub.add_parser('style-record-preview', help='register a real generated style preview')
+    style_preview.add_argument('run')
+    style_preview.add_argument('option_id')
+    style_preview.add_argument('--file', required=True)
+    style_lock = sub.add_parser('style-lock', help='lock a user-selected generated style option')
+    style_lock.add_argument('run')
+    style_lock.add_argument('selection')
+    style_lock.add_argument('--adjustments', default=None)
 
     init = sub.add_parser('init')
     init.add_argument('run')
@@ -205,12 +235,31 @@ def main():
             from .driver import init_brief as run_init_brief
             result = run_init_brief(
                 args['run'], title=args['title'], goal=args['goal'], form=args['form'],
-                style=args['style'], distribution=args['distribution'], duration=args['duration'],
+                style=args['style'], style_text=args['style_text'], style_references=args['style_reference'],
+                creative_flow=not args['legacy_flow'], explore_ideas=args['explore_ideas'], distribution=args['distribution'], duration=args['duration'],
                 episodes=args['episodes'], constraints=args['constraints'], facts=args['facts'],
                 story_file=args['story_file'], mode=args['mode'], approval=args['approval'],
                 production_config=args['production_config'], preset=args['preset'],
             )
             result['entry'] = _entry_summary(args['run'])
+        elif command == 'concept-select':
+            from .concepts import select
+            result = select(args['run'].resolve(), args['selection'])
+        elif command == 'style-intake':
+            from .style_flow import initialize_style
+            result = initialize_style(args['run'], style_text=args['style_text'], reference_images=args['reference'])
+        elif command == 'style-submit-analysis':
+            from .style_flow import submit_analysis
+            result = submit_analysis(args['run'], read(Path(args['file'])))
+        elif command == 'style-submit-proposals':
+            from .style_flow import submit_proposals
+            result = submit_proposals(args['run'], read(Path(args['file'])))
+        elif command == 'style-record-preview':
+            from .style_flow import record_preview
+            result = record_preview(args['run'], args['option_id'], args['file'])
+        elif command == 'style-lock':
+            from .style_flow import lock_style
+            result = lock_style(args['run'], args['selection'], adjustments=args['adjustments'])
         elif command == 'init':
             media, config = _init_options(args)
             result = engine.initialize(args['run'], read(Path(args['brief'])), args['approval'],

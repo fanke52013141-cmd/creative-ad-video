@@ -1,5 +1,12 @@
 # Video Flow — 通用视频创作 Codex Agent Flow
 
+## 新版创作流程
+
+通过 `init-brief --mode codex` 新建项目，默认启用独立剧本评审、风格确认、同场四宫格与单格返修。可用 `--style-text`、`--style-reference` 指定风格，未提供时将生成五张同场样片供选择。可选 `--explore-ideas` 开启三方向创意探索。已有项目按原协议续跑。
+
+[操作说明、任务依赖与返修命令](docs/creative-flow.md) · [Codex 调度说明](.agents/skills/run-video-flow/SKILL.md)
+
+
 面向 **Codex** 设计的通用视频创作 Agent Flow：采用 **状态机强驱动（`python -m video_flow drive`）** 防止大模型越轨自由发挥；由 Python CLI 管状态机、上下文切片、刚性填空模板、可视化审片看板与多目标资产包编译；由 Codex 主 Agent 协调全新上下文子 Agent 与原生生图能力，产出结构完整、可独立校验的**视频创作资产包**。
 
 ## 核心特性

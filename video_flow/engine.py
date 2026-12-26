@@ -132,6 +132,9 @@ def initialize(run, brief, approval='key_decisions', root=ROOT, media=False, pro
         if preset is not None:
             production['production']['workflow_preset'] = preset
     dynamic = production is not None and production['production'].get('prompt_style') == 'dynamic'
+    if brief.get('creative_flow_version') == 2:
+        require(dynamic and production['production']['media_mode'] in ('generate','hybrid'),
+                'creative flow requires a dynamic image profile; use --legacy-flow for other profiles')
     effective_preset = (production['production'].get('workflow_preset', 'strict') if production else (preset or 'strict'))
     workflow = materialize_workflow(workflow, production is not None, dynamic=dynamic, preset=effective_preset)
     if production:
@@ -206,6 +209,12 @@ def integrity(run, state):
     for name in state['artifacts']:
         artifact(run, state, name)
     verify_events(state)
+    for file, expected in state.get('panel_reports', {}).items():
+        require(digest(inside(run, file, True)) == expected, 'panel evidence changed')
+    if 'style_lock' in state['artifacts']:
+        lock = artifact(run, state, 'style_lock')
+        for image in [lock['approved_preview'], *lock['reference_images']]:
+            require(digest(inside(run, image['path'], True)) == image['sha256'], 'locked style image changed')
     if state.get('story_source'):
         ref = state['story_source']
         require(digest(inside(run, ref['path'], True)) == ref['sha256'], 'imported story source changed')
@@ -219,6 +228,7 @@ def task_roles(run, state):
             continue
         task = read(inside(run, entry['path'], True))
         (reviewers if task.get('review_target') else authors).add(entry['agent_id'])
+    reviewers.update(e['agent_id'] for e in state['events'] if e.get('action') == 'panel_review')
     return authors, reviewers
 
 
@@ -322,6 +332,35 @@ def fanout_queue(run, state, row):
     raise FlowError('unsupported fanout source: ' + str(spec['source']))
 
 
+def creative_enabled(run, state):
+    return state.get('version') == '0.2.0' and artifact(run, state, 'brief').get('creative_flow_version') == 2
+
+
+def attach_creative(run, state, packet):
+    stage = packet['stage']
+    if stage == 'story' and packet['inputs']['brief'].get('style_pending'):
+        packet['style_pending'] = True
+    if stage == 'story' and packet['inputs']['brief'].get('explore_ideas'):
+        packet['concept'] = artifact(run, state, 'concept')
+        packet['input_refs']['concept'] = state['artifacts']['concept'].copy()
+    if stage == 'story_review':
+        from .creative import verified_summary
+        packet['review_bundle'] = verified_summary(run, state)
+    if stage in ('story', 'story_review'):
+        return
+    lock = artifact(run, state, 'style_lock')
+    packet['style_lock'] = lock
+    if packet['artifact_type'] == 'media_item':
+        for image in [lock['approved_preview'], *lock['reference_images']]:
+            path = inside(run, image['path'], True)
+            require(digest(path) == image['sha256'], 'style reference changed')
+            packet['fanout']['reference_images'].append(dict(
+                reference_key=image.get('id', 'STYLE_PREVIEW'), role='仅风格参考',
+                absolute_path=str(path), sha256=image['sha256'], file=image['path'],
+                canonical_name=path.name, asset_kind='style'))
+    packet['input_refs']['style_lock'] = state['artifacts']['style_lock'].copy()
+
+
 def dispatch(run, stage, item=None, executor_type='agent'):
     run = Path(run)
     with transaction(run) as state:
@@ -349,6 +388,8 @@ def dispatch(run, stage, item=None, executor_type='agent'):
         for key in row['inputs']:
             packet['inputs'][key] = artifact(run, state, key)
             packet['input_refs'][key] = state['artifacts'][key].copy()
+        if creative_enabled(run, state):
+            attach_creative(run, state, packet)
         if row.get('reviews') and current_protocol(workflow):
             packet['review_protocol'] = REVIEW_V1
             if packet['inputs'][row['reviews']].get('type') == 'media':
@@ -508,6 +549,15 @@ def dispatch_item(run, state, workflow, row, item, executor_type='agent'):
         else:
             packet['repair_feedback'] = feedback_value
     _apply_user_revision(run, entry, packet, item=item)
+    if creative_enabled(run, state):
+        attach_creative(run, state, packet)
+        if row['id'] in ('board_media', 'video_prompts'):
+            from .continuity import attach
+            attach(run, state, packet, artifacts)
+        if row['id'] == 'board_media' and executor_type == 'agent':
+            from .creative import edit_reference
+            previous = packet.get('repair_feedback', {}).get('previous', {}).get('artifact')
+            edit_reference(run, packet, previous or cell.get('previous_board'))
     packet['input_hashes'] = {k: v['sha256'] for k, v in packet['input_refs'].items()}
     if executor_type == 'agent':
         from .templates import write_candidate_template
@@ -550,6 +600,9 @@ def _bind_in_tx(run, state, task_id, agent_id):
     require(entry['status'] == 'dispatched' and entry['agent_id'] is None, 'task already bound or closed')
     # Run-wide role isolation: no agent may review anything it (or its id) authored.
     authors, reviewers = task_roles(run, state)
+    if task.get('review_bundle'):
+        require(agent_id not in {r['reviewer_id'] for r in task['review_bundle']['role_reviews'].values()},
+                'synthesis requires a fresh reviewer')
     if task['review_target']:
         require(agent_id not in authors, 'reviewer must differ from any author of this run')
     else:
@@ -700,6 +753,20 @@ def invalidate(run, stage, reason, item=None):
         origin = row.get('reviews', stage)
         request = _record_user_revision(run, state, origin, reason)
         invalidate_state(state, workflow, origin, reason)
+        if origin in ('story', 'style') and creative_enabled(run, state):
+            for name in ('style_lock', 'style_flow'):
+                if name in state['artifacts']:
+                    old = state['artifacts'].pop(name)
+                    snapshot = run / 'history' / (old['sha256'] + '.json')
+                    write(snapshot, read(inside(run, old['path'], True)))
+                    state['history'].append(dict(stage=name, path=snapshot.relative_to(run).as_posix(),
+                                                 revision=old['revision'], sha256=digest(snapshot)))
+            intake = artifact(run, state, 'style_intake')
+            value = dict(schema_version='1.0', type='style_flow', status='analysis_pending',
+                         source_kind=intake['source_kind'], analysis=None, proposals=[], lock=None)
+            write(run / 'style/style_state.json', value)
+            state['artifacts']['style_flow'] = dict(path='style/style_state.json', revision=1,
+                                                   sha256=digest(run / 'style/style_state.json'))
         state['stages'][origin]['user_revision'] = request
     return {'invalidated_from': origin}
 
@@ -710,6 +777,8 @@ def _validate_candidate(run, state, workflow, task, row, candidate):
     normalized_item = None
     if row.get('reviews'):
         target = row['reviews']
+        if task.get('review_bundle', {}).get('verdict') == 'revise':
+            require(candidate.get('verdict') == 'revise', 'independent script review requires revision')
         review_check(candidate, task['inputs'][target], task['input_hashes'][target], row['criteria'])
         if current_protocol(workflow):
             review_v1_check(candidate, task['inputs'][target], lambda r: digest(inside(run, r['file'], True)))
@@ -917,8 +986,10 @@ def media_revise(state, workflow, target, review_ref, review, run=None):
         cell = entry['item_states'][item]
         if cell.get('task_id'):
             state['tasks'][cell['task_id']]['status'] = 'stale'
-        entry['results'].pop(item, None)
+        previous = entry['results'].pop(item, None)
         entry['item_states'][item] = {'status': 'pending', 'attempts': cell['attempts'], 'task_id': None}
+        if target == 'board_media' and previous:
+            entry['item_states'][item]['previous_board'] = previous
     if target in state['artifacts']:
         state['history'].append({'stage': target, **state['artifacts'].pop(target)})
     entry['status'] = 'in_progress'
@@ -1300,6 +1371,11 @@ def next_tasks(run, limit=None):
                               'status': entry['status'], 'agent_id': t.get('agent_id')})
 
     in_flight_media = sum(1 for x in in_flight if x.get('item'))
+    creative = creative_enabled(run_path, state)
+    if creative:
+        cap = min(cap, max_concurrent)
+        in_flight_media = sum(x['stage'] == 'asset_media' for x in in_flight)
+        text_slots = max(0, min(limit or 4, 4) - sum(x['stage'] == 'video_prompts' for x in in_flight))
     media_slots = max(0, cap - in_flight_media)
     dispatchable = []
     for row in ready_rows(workflow, state):
@@ -1310,7 +1386,21 @@ def next_tasks(run, limit=None):
             pending_items = [q for q in queue
                              if cells.get(q['item'], {}).get('status', 'pending') == 'pending'
                              and cells.get(q['item'], {}).get('attempts', 0) <= workflow['repair_limit']]
-            take = pending_items[:media_slots] if is_media else pending_items[:cap]
+            batches = {}
+            if creative and row['id'] == 'board_media':
+                from .creative import board_batches, board_groups
+                plan = artifact(run_path, state, 'production_plan')
+                storyboard = artifact(run_path, state, 'storyboard')
+                busy = {x['item'] for x in in_flight if x['stage'] == 'board_media'}
+                media_slots = max(0, media_slots - sum(bool(busy.intersection(g)) for g in board_groups(plan, storyboard)))
+                by_id = {q['item']: q for q in pending_items}
+                groups = board_batches(plan, storyboard, cells, by_id, media_slots)
+                take = [by_id[k] for group in groups for k in group]
+                batches = {k: group for group in groups if len(group) == 4 for k in group}
+            elif creative and not is_media:
+                take = pending_items[:text_slots]
+            else:
+                take = pending_items[:media_slots] if is_media else pending_items[:cap]
             if is_media:
                 media_slots = max(0, media_slots - len(take))
             for q in take:
@@ -1332,6 +1422,8 @@ def next_tasks(run, limit=None):
                         entry_info['executor'] = 'mock_fixture'
                 else:
                     entry_info['executor'] = 'codex_subagent'
+                if q['item'] in batches:
+                    entry_info['native_quad'] = batches[q['item']]
                 dispatchable.append(entry_info)
         else:
             skill = route['writer'] if row['skill'] == '$writer' else row['skill']

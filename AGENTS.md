@@ -19,3 +19,7 @@
 
 *仅当用户明确要求修改本仓库框架代码本身，或明确声明“先纯聊天不建项目”时，才豁免上述流程锁。*
 *仓库自检：`python -m video_flow doctor`；`python -m unittest discover -s tests -v`；`python scripts/check_document_references.py`；`python scripts/check_repository_policy.py`。*
+
+## 新版创作任务
+
+以 drive 的实际字段为准。创意探索、独立剧本评审、风格分析和样片生成均由全新上下文子 Agent 执行。按任务卡的专用收口命令登记结果，不将其替换为普通 complete。原生四宫格为单次生图、四份独立回执。STOP_FOR_CONCEPT_SELECTION 和 STOP_FOR_STYLE_SELECTION 必须等用户选择。执行细节见 .agents/skills/run-video-flow/SKILL.md。
